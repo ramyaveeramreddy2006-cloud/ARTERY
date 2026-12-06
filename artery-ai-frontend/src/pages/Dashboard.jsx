@@ -25,13 +25,14 @@ import {
   Tooltip,
   Legend,
 } from 'chart.js';
-import { Bar, Doughnut, Pie, Line } from 'react-chartjs-2';
+import { Bar, Doughnut, Pie } from 'react-chartjs-2';
 
 import Card from '../components/Card/Card';
 import Button from '../components/Button/Button';
 import StatusBadge from '../components/StatusBadge/StatusBadge';
 import LoadingSpinner from '../components/Loading/LoadingSpinner';
-import { getAppointments, getCases, getReports, getSegmentationComparison, generateSegmentationComparison, getModelReports, getModelStatus, getSegmentationGallery, generateClassifierLearningCurves, getModelRocCurve } from '../services/api';
+import DashboardModelShowcase from '../components/DashboardModelShowcase';
+import { getAppointments, getCases, getReports, getSegmentationComparison, generateSegmentationComparison } from '../services/api';
 import { useLanguage } from '../context/LanguageContext';
 
 // Register Chart.js elements
@@ -53,14 +54,6 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [segmentationReport, setSegmentationReport] = useState(null);
-  const [modelReports, setModelReports] = useState(null);
-  const [modelStatus, setModelStatus] = useState(null);
-  const [rocReport, setRocReport] = useState(null);
-  const [curveBusy, setCurveBusy] = useState(false);
-  const [gallery, setGallery] = useState(null);
-  const [galleryError, setGalleryError] = useState('');
-  const [galleryIndex, setGalleryIndex] = useState(0);
-  const [reportMessage, setReportMessage] = useState('');
   const [generatingReport, setGeneratingReport] = useState(false);
   const [appointments, setAppointments] = useState([]);
   const [reports, setReports] = useState([]);
@@ -86,11 +79,6 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => { getSegmentationComparison().then(setSegmentationReport).catch(() => setSegmentationReport(null)); }, []);
-  useEffect(() => {
-    Promise.all([getModelReports(), getModelStatus(), getSegmentationGallery(), getModelRocCurve()]).then(([reportsData,statusData,galleryData,rocData]) => {
-      setModelReports(reportsData || null); setModelStatus(statusData || null); setGallery(galleryData || null); setRocReport(rocData || null);
-    }).catch(error => setGalleryError(error.message || 'Held-out results could not be loaded.'));
-  }, []);
   useEffect(() => { if (user?.role?.toLowerCase() === 'doctor') getAppointments().then(setAppointments).catch(() => setAppointments([])); }, [user?.role]);
   useEffect(() => {
     getReports()
@@ -125,28 +113,7 @@ export default function Dashboard() {
   const reviewCases = cases.filter((c) => c.status === 'Review Required' || c.status === 'Failed').length;
   const pendingReviewReports = reports.filter(report => report.status === 'Pending Review').length;
   const recentReports = reports.slice(0, 5);
-  const detectorMetrics = modelReports?.testing?.metrics?.stenosis_detection || {};
-  const severityMetrics = modelReports?.testing?.metrics?.severity_classification || {};
-  const confusion = severityMetrics.confusion_matrix || [];
-  const detectorCurve = modelReports?.classifier_learning_curves || modelReports?.training?.validation_metrics?.stenosis_detection?.training_curve || null;
-  const gallerySample = gallery?.samples?.[galleryIndex] || null;
-  const binaryConfusion = rocReport?.confusion_matrix?.values || [];
-  const testCount = modelReports?.testing?.test_cases_count ?? null;
-  const rocValues = rocReport?.curve || {};
-  const rocPoints = (rocValues.false_positive_rate || []).map((x,index)=>({x,y:rocValues.true_positive_rate?.[index]})).filter(point=>Number.isFinite(point.x)&&Number.isFinite(point.y));
-  const classifierTreePoints = detectorCurve?.values || [];
-  const learningLossData = { labels:classifierTreePoints.map(point=>point.estimators), datasets:[
-    {label:'Train loss',data:classifierTreePoints.map(point=>point.train?.log_loss ?? null),borderColor:'#ef4444',backgroundColor:'#ef4444',tension:.25},
-    {label:'Validation loss',data:classifierTreePoints.map(point=>point.validation?.log_loss ?? null),borderColor:'#3b82f6',backgroundColor:'#3b82f6',tension:.25},
-  ]};
-  const learningScoreData = { labels:classifierTreePoints.map(point=>point.estimators), datasets:[
-    {label:'Train accuracy',data:classifierTreePoints.map(point=>point.train?.accuracy == null ? null : point.train.accuracy*100),borderColor:'#0d9488',backgroundColor:'#0d9488',tension:.25},
-    {label:'Validation accuracy',data:classifierTreePoints.map(point=>point.validation?.accuracy == null ? null : point.validation.accuracy*100),borderColor:'#7c3aed',backgroundColor:'#7c3aed',tension:.25},
-    {label:'Validation F1',data:classifierTreePoints.map(point=>point.validation?.f1 == null ? null : point.validation.f1*100),borderColor:'#f59e0b',backgroundColor:'#f59e0b',borderDash:[5,4],tension:.25},
-  ]};
-  const learningOptions=(title,yTitle)=>({responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom',labels:{boxWidth:10,font:{size:10}}},title:{display:true,text:title}},scales:{x:{title:{display:true,text:detectorCurve?.x_axis_label || 'Measured training step'}},y:{beginAtZero:false,title:{display:true,text:yTitle},grid:{color:'#f1f5f9'}}}});
-  const rocChartData={datasets:[{label:`Held-out ROC${rocReport?.roc_auc == null ? '' : ` ? AUC ${(rocReport.roc_auc*100).toFixed(1)}%`}`,data:rocPoints,showLine:true,pointRadius:2,borderColor:'#2563eb',backgroundColor:'#2563eb',tension:0},{label:'Chance baseline',data:[{x:0,y:0},{x:1,y:1}],showLine:true,pointRadius:0,borderColor:'#94a3b8',borderDash:[5,4]}]};
-  const rocChartOptions={responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom',labels:{boxWidth:10,font:{size:10}}}},scales:{x:{type:'linear',min:0,max:1,title:{display:true,text:'False positive rate (1 ? specificity)'}},y:{min:0,max:1,title:{display:true,text:'True positive rate (sensitivity)'}}}};
+
 
   // Modality Breakdown for Doughnut Chart
   const modalityCounts = cases.reduce((acc, c) => {
@@ -309,24 +276,7 @@ export default function Dashboard() {
         {appointments.length ? <div className="divide-y divide-slate-100">{appointments.slice(0, 5).map(appointment => <div key={appointment.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"><div><p className="text-sm font-semibold text-slate-900">{appointment.patientName}</p><p className="text-xs text-slate-500">{new Date(appointment.scheduledAt).toLocaleString()} · {appointment.reason || 'Appointment request'}</p></div><span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${appointment.status === 'Pending' ? 'bg-amber-50 text-amber-800' : appointment.status === 'Confirmed' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>{appointment.status}</span></div>)}</div> : <p className="text-sm text-slate-500">No patient appointment requests yet. New requests will appear here.</p>}
       </Card>}
 
-      <Card title="Segmentation & stenosis workflow" subtitle="Original scan, reference mask, U-Net prediction and measured overlays from the fixed held-out test split">
-        <div className="grid gap-5 lg:grid-cols-2 lg:items-center">
-          <div><p className="text-sm leading-relaxed text-slate-600">Inspect original angiograms alongside reference vessel masks, predictions, and true/false-positive comparison overlays. Select a held-out case to compare the fixed test-set model output.</p><div className="mt-4 flex flex-wrap gap-2"><Link to="/xrays" className="rounded-lg bg-medical-700 px-3 py-2 text-xs font-semibold text-white">Open X-ray library</Link><Link to="/training" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700">Training & testing</Link></div><p className="mt-3 text-[11px] text-slate-500">Green=TP, red=FP, blue=FN. Research visualization only; not patient-specific diagnosis.</p></div>
-          <img src="/segmentation_examples.png" alt="Original angiogram, reference segmentation, threshold baseline and refined prediction on held-out test examples" className="w-full rounded-xl border border-slate-200 bg-slate-950 object-contain" loading="lazy" />
-          {gallerySample && <div className="lg:col-span-2 rounded-xl border border-slate-200 bg-white p-4"><div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="text-sm font-bold text-slate-900">Held-out example ? {gallerySample.caseId}</h3><p className="mt-1 text-[10px] text-slate-500">{gallerySample.model} ? Dice {Number(gallerySample.metrics.dice).toFixed(3)} ? IoU {Number(gallerySample.metrics.iou).toFixed(3)} ? test split</p></div><div className="flex gap-2"><button type="button" disabled={galleryIndex===0} onClick={()=>setGalleryIndex(index=>Math.max(0,index-1))} className="rounded border px-3 py-1.5 text-xs disabled:opacity-40">Previous</button><span className="self-center text-[10px] text-slate-500">{galleryIndex+1} / {gallery.count}</span><button type="button" disabled={galleryIndex+1>=gallery.count} onClick={()=>setGalleryIndex(index=>Math.min(gallery.count-1,index+1))} className="rounded border px-3 py-1.5 text-xs disabled:opacity-40">Next</button></div></div><div className="mt-3 grid grid-cols-2 gap-2 xl:grid-cols-4">{[['Original angiogram',gallerySample.original_b64],['Ground-truth mask',gallerySample.ground_truth_b64],['Model prediction',gallerySample.prediction_b64],['TP green ? FP red ? FN blue',gallerySample.overlay_b64]].map(([label,src])=><figure key={label} className="overflow-hidden rounded border border-slate-200"><figcaption className="border-b border-slate-100 px-2 py-1 text-[10px] font-semibold text-slate-700">{label}</figcaption><img src={src} alt={`${label} for ${gallerySample.caseId}`} className="h-36 w-full bg-slate-950 object-contain"/></figure>)}</div><p className="mt-2 text-[10px] text-amber-800">{gallerySample.limitations}</p></div>}
-          {galleryError && <p role="alert" className="lg:col-span-2 rounded bg-rose-50 p-3 text-xs text-rose-800">{galleryError}</p>}
-        </div>
-      </Card>
-
-      <Card title="Classifier training curves and held-out evaluation" subtitle="Random Forest measurements by cumulative tree count, plus cohort-level held-out ROC and confusion matrix. These are not neural-network epoch curves." action={<Button size="sm" variant="outline" disabled={curveBusy} onClick={async()=>{setCurveBusy(true);setReportMessage('');try{const result=await generateClassifierLearningCurves();setReportMessage(result.message);for(let attempt=0;attempt<8;attempt++){await new Promise(resolve=>setTimeout(resolve,1500));const updated=await getModelReports();if(updated?.classifier_learning_curves?.points?.length){setModelReports(updated);break;}}}catch(error){setReportMessage(error.message||'Classifier curve calculation failed.');}finally{setCurveBusy(false);}}}>{curveBusy?'Measuring?':'Measure classifier curve'}</Button>}>
-        {reportMessage && <p className="mb-3 rounded-lg bg-sky-50 p-2 text-xs text-sky-800">{reportMessage}</p>}
-        <div className="grid gap-4 xl:grid-cols-3"><div className="grid gap-3 md:grid-cols-2 xl:col-span-2">{classifierTreePoints.length ? <><div className="h-56 rounded border border-slate-200 p-2"><Line data={learningLossData} options={learningOptions('Stenosis classifier loss','Log loss')}/></div><div className="h-56 rounded border border-slate-200 p-2"><Line data={learningScoreData} options={learningOptions('Accuracy and F1','Score (%)')}/></div></> : <p className="rounded border border-dashed border-slate-300 p-4 text-xs text-slate-600 md:col-span-2">No measured curve is saved. Choose ?Measure classifier curve? to evaluate the fitted forest?s train/validation prefixes. The held-out test split is excluded.</p>}</div><div className="grid gap-3 rounded border border-slate-200 p-3"><div className="h-48">{rocPoints.length>1?<Line data={rocChartData} options={rocChartOptions}/>:<p className="grid h-full place-items-center text-center text-xs text-slate-500">Held-out ROC coordinates are unavailable; rerun model testing to generate them.</p>}</div>{binaryConfusion.length===2 && <div><p className="text-[10px] font-bold uppercase text-slate-600">Held-out binary confusion matrix</p><div className="mt-2 grid grid-cols-2 gap-2">{[['TN',binaryConfusion[0]?.[0],'bg-emerald-50'],['FP',binaryConfusion[0]?.[1],'bg-rose-50'],['FN',binaryConfusion[1]?.[0],'bg-amber-50'],['TP',binaryConfusion[1]?.[1],'bg-sky-50']].map(([label,value,color])=><div key={label} className={`rounded p-2 ${color}`}><b className="text-[10px]">{label}</b><span className="ml-2 text-sm font-bold">{value}</span></div>)}</div></div>}<p className="text-[10px] text-slate-500">{testCount ?? '?'} held-out cases. Cohort statistics are not per-scan confidence.</p></div></div>
-      </Card>
-
-      <Card title="Held-out segmentation examples" subtitle={gallery ? `${gallery.count} fixed test samples ? ${gallery.model}` : 'Original, reference mask, prediction and overlay from the fixed test split'}>
-        {galleryError && <p role="alert" className="mb-3 rounded bg-rose-50 p-2 text-xs text-rose-800">{galleryError}</p>}
-        {gallerySample ? <><div className="mb-3 flex flex-wrap items-center justify-between gap-2"><div><b className="text-sm text-slate-900">{gallerySample.caseId}</b><p className="text-[10px] text-slate-500">Dice {Number(gallerySample.metrics.dice).toFixed(3)} ? IoU {Number(gallerySample.metrics.iou).toFixed(3)} ? test split</p></div><div className="flex items-center gap-2"><button type="button" disabled={!galleryIndex} onClick={()=>setGalleryIndex(i=>Math.max(0,i-1))} className="rounded border px-3 py-1 text-xs disabled:opacity-40">Previous</button><span className="text-[10px]">{galleryIndex+1}/{gallery.count}</span><button type="button" disabled={galleryIndex+1>=gallery.count} onClick={()=>setGalleryIndex(i=>Math.min(gallery.count-1,i+1))} className="rounded border px-3 py-1 text-xs disabled:opacity-40">Next</button></div></div><div className="grid grid-cols-2 gap-2 xl:grid-cols-4">{[['Original',gallerySample.original_b64],['Ground truth',gallerySample.ground_truth_b64],['U-Net prediction',gallerySample.prediction_b64],['TP green ? FP red ? FN blue',gallerySample.overlay_b64]].map(([label,src])=><figure key={label} className="overflow-hidden rounded border border-slate-200"><figcaption className="border-b px-2 py-1 text-[10px] font-semibold">{label}</figcaption><img src={src} alt={`${label} ${gallerySample.caseId}`} className="h-40 w-full bg-slate-950 object-contain"/></figure>)}</div><p className="mt-2 text-[10px] text-amber-800">{gallerySample.limitations}</p></> : <p className="rounded border border-dashed border-slate-300 p-4 text-xs text-slate-600">{galleryError || 'Loading held-out examples?'}</p>}
-      </Card>
+      <DashboardModelShowcase />
 
       {/* KPI Stat Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
