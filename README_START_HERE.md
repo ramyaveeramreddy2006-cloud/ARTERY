@@ -55,6 +55,20 @@ $env:ARTERY_API_URL = "http://127.0.0.1:8000/api"
 
 For Streamlit Community Cloud, deploy the root `streamlit_app.py` from the GitHub repository and add `ARTERY_API_URL = "https://<your-api-host>/api"` in the app's Secrets. The FastAPI backend, persistent database, and uploads must be hosted separately on a secured HTTPS service; a Streamlit Cloud app cannot connect to your PC's localhost. No cloud backend or Streamlit deployment is provisioned by this repository. Use synthetic/demo records only unless your hosting arrangement is explicitly approved for protected health information.
 
+### Deploy the backend on Render
+
+The repository includes `render.yaml` for a demo FastAPI deployment. In Render, choose **New → Blueprint**, connect `ramyaveeramreddy2006-cloud/ARTERY`, and select the `publish-review-updates` branch. Render creates the `artery-api` web service and generates `ARTERY_SECRET_KEY`.
+
+The Blueprint uses Render's free web-service tier. Its SQLite database and uploads are temporary and can be erased during restarts or deploys; do not use this tier for real patient records. For persistent storage, upgrade to a paid service and attach a Render persistent disk at `/app/data` before using the app for ongoing data.
+
+After Render reports a healthy service, copy its HTTPS URL and add this to the Streamlit app's Secrets:
+
+```toml
+ARTERY_API_URL = "https://<render-service-name>.onrender.com/api"
+```
+
+Then reboot the Streamlit app. The backend health endpoint is `https://<render-service-name>.onrender.com/api/health`.
+
 ## Main workflows
 
 - Dashboard: registry status, dataset preview, segmentation comparison, and measured performance reports.

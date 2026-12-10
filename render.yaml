@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: artery-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: ARTERY_SECRET_KEY
+        generateValue: true
+      - key: ARTERY_DB_PATH
+        value: /app/data/artery_ai.db
+      - key: ARTERY_UPLOAD_DIR
+        value: /app/data/uploads
+      - key: CORS_ORIGINS
+        value: https://artery-qugchpfh4rm8im4yqcgqtx.streamlit.app
+      - key: ARTERY_ENTERPRISE_ADMIN_EMAILS
+        sync: false
