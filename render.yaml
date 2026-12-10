@@ -14,6 +14,13 @@ services:
       - key: ARTERY_UPLOAD_DIR
         value: /app/data/uploads
       - key: CORS_ORIGINS
-        value: https://artery-qugchpfh4rm8im4yqcgqtx.streamlit.app
+        value: https://artery-web.onrender.com,https://artery-qugchpfh4rm8im4yqcgqtx.streamlit.app
       - key: ARTERY_ENTERPRISE_ADMIN_EMAILS
         sync: false
+  - type: web
+    name: artery-web
+    runtime: docker
+    dockerfilePath: ./artery-ai-frontend/Dockerfile.render
+    dockerContext: .
+    plan: free
+    healthCheckPath: /healthz
