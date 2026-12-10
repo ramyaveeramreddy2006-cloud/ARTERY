@@ -691,7 +691,7 @@ function FeatureContent({ slug }) {
         if (!active) return;
         const records = [...(result?.cases || [])].sort((a, b) => String(a.id).localeCompare(String(b.id)));
         setCases(records);
-        setCaseId(current => current || records[0]?.id || '');
+        setCaseId(current => current || records.find(item => /^INF-CAS-\d{4}$/.test(item.id))?.id || records[0]?.id || '');
       })
       .catch(error => {
         if (active) setCaseError(error.message || 'Existing cases could not be loaded.');

@@ -198,7 +198,7 @@ export default function ExplainableAI() {
         const records = [...(result?.cases || [])].sort((a, b) => String(a.id).localeCompare(String(b.id)));
         setCases(records);
         if (routeCaseId) setSelectedId(routeCaseId);
-        else if (!selectedId) setSelectedId(records[0]?.id || '');
+        else if (!selectedId) setSelectedId(records.find(item => /^INF-CAS-\d{4}$/.test(item.id))?.id || records[0]?.id || '');
       })
       .catch(error => {
         if (active) setListError(error.message || 'Authorized case list could not be loaded.');
@@ -509,7 +509,7 @@ export default function ExplainableAI() {
               {selectedId && !cases.some(item => item.id === selectedId) && <option value={selectedId}>{selectedId} · research or direct case</option>}
             </select>
           </label>
-          <span className="text-xs text-slate-500">{caseLoading ? 'Loading patient-specific data…' : 'Data source: authenticated FastAPI endpoints'}</span>
+          <span className="text-xs text-slate-500">{caseLoading ? 'Loading patient-specific data…' : 'Data source: bundled synthetic dataset and authenticated FastAPI endpoints'}</span>
         </div>
         {caseData && (
           <dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
