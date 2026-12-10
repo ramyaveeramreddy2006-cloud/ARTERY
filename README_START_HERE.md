@@ -2,7 +2,7 @@
 
 ## Public repository and data setup
 
-The source repository intentionally excludes local credentials, databases, backups, virtual environments, downloaded archives, and generated full-size dataset image collections. The deterministic synthetic dataset generator and a tiny synthetic demo set are included. See [dataset/README.md](dataset/README.md) for local data setup and third-party dataset licensing guidance.
+The source repository excludes local credentials, databases, backups, virtual environments, downloaded archives, and third-party datasets. The complete 675-case synthetic image/mask/centerline dataset and its deterministic generator are included. The tiny synthetic demo set is also included. See [dataset/README.md](dataset/README.md) for data setup and third-party dataset licensing guidance.
 
 Pushing source code to GitHub does not deploy the backend as a public live website. The Docker Compose app requires a host that can run its FastAPI service and persistent storage. GitHub Pages alone can host only a static frontend.
 

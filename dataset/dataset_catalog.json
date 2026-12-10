@@ -1,0 +1,37 @@
+{
+  "dataset_name": "Infosys Artery AI Coronary Angiography Benchmark",
+  "version": "2.4.0",
+  "organization": "Infosys Healthcare & Life Sciences AI Lab",
+  "total_cases": 675,
+  "train_cases": 455,
+  "val_cases": 65,
+  "test_cases": 155,
+  "severity_distribution": {
+    "Moderate": 155,
+    "Normal": 130,
+    "Mild": 130,
+    "Severe": 130,
+    "Critical": 130
+  },
+  "vessel_distribution": {
+    "LAD - Distal": 87,
+    "RCA - Distal": 71,
+    "LAD - Mid": 70,
+    "Posterior Descending (PDA)": 69,
+    "RCA - Proximal": 68,
+    "LCx - Proximal": 65,
+    "RCA - Mid": 64,
+    "LAD - Proximal": 55,
+    "Left Main (LMCA)": 54,
+    "LCx - Obtuse Marginal (OM1)": 47,
+    "LAD - Main Stem": 25
+  },
+  "modalities": {
+    "CTA": 221,
+    "X-Ray Angiography (ICA)": 220,
+    "MRA": 209,
+    "High-Res Angiography (512x512)": 25
+  },
+  "has_ground_truth_masks": true,
+  "has_centerlines": true
+}

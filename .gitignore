@@ -41,13 +41,6 @@ grafana-data/
 /arcade (1)/
 /dataset/ARCADE/
 /dataset/CADICA/
-/dataset/images/
-/dataset/masks/
-/dataset/centerlines/
-/dataset/clinical_manifest.csv
-/dataset/labels.csv
-/dataset/dataset_catalog.json
-/dataset/*.csv
 /AngioCAD_*.xlsx
 /backend/demo_seed.json
 
