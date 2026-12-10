@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import json
+import csv
 import logging
 import hmac
 import hashlib
@@ -73,6 +74,7 @@ PROJECT_ROOT = BASE_DIR.parent
 DATASET_DIR = PROJECT_ROOT / "dataset"
 DEMO_DATASET_DIR = PROJECT_ROOT / "dataset_demo"
 IMAGES_DIR = DATASET_DIR / "images"
+MASKS_DIR = DATASET_DIR / "masks"
 TRAINING_DIR = PROJECT_ROOT / "training"
 _ARCADE_INDEX = None
 _CADICA_INDEX = None
@@ -3087,10 +3089,32 @@ def dataset_summary(user=Depends(clinical_user)):
 
 @app.get("/api/dataset/images")
 def dataset_images(user=Depends(clinical_user)):
-    arcade_images = arcade_index()["records"]
-    if not arcade_images:
-        raise HTTPException(503, "ARCade dataset not found. Extract its syntax and stenosis folders or set ARTERY_ARCADE_DIR.")
-    return {"total": len(arcade_images), "source": "ARCade", "images": arcade_images}
+    manifest_path = DATASET_DIR / "clinical_manifest.csv"
+    if not manifest_path.is_file():
+        raise HTTPException(503, "The bundled synthetic dataset manifest is unavailable.")
+    records = []
+    with manifest_path.open("r", encoding="utf-8", newline="") as manifest_file:
+        for row in csv.DictReader(manifest_file):
+            records.append({
+                "caseId": row["case_id"],
+                "patientId": row["patient_id"],
+                "fileName": row["file_name"],
+                "modality": row["modality"],
+                "region": row["anatomical_region"],
+                "vessel": row["vessel_segment"],
+                "severity": row["severity"],
+                "status": "Synthetic research sample",
+                "task": "synthetic-segmentation",
+                "split": row["split"],
+                "narrowingPercent": float(row["narrowing_percentage"]),
+                "referenceAnnotationAvailable": bool(row["mask_file"]) and (MASKS_DIR / row["mask_file"]).is_file(),
+            })
+    return {
+        "total": len(records),
+        "source": "Synthetic 675-case dataset",
+        "images": records,
+        "notice": "Synthetic demonstration data only; not patient records or calibrated clinical measurements.",
+    }
 
 @app.get("/api/cadica/images")
 def cadica_images(
@@ -3102,7 +3126,15 @@ def cadica_images(
 ):
     records = cadica_index()["records"]
     if not records:
-        raise HTTPException(503, "CADICA selectedVideos dataset was not found. Extract CADICA under dataset/CADICA.")
+        return {
+            "total": 0,
+            "limit": limit,
+            "offset": offset,
+            "source": "CADICA",
+            "images": [],
+            "available": False,
+            "message": "CADICA selectedVideos is not included. Extract the licensed third-party dataset under dataset/CADICA to enable it.",
+        }
     if annotated_only:
         records = [record for record in records if record["annotationPath"]]
     query = search.strip().lower()

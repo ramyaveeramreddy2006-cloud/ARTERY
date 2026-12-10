@@ -159,7 +159,7 @@ export default function ExplainableAI() {
   const [cadicaSamples, setCadicaSamples] = useState([]);
   const [cadicaTotal, setCadicaTotal] = useState(0);
   const [cadicaAnnotatedOnly, setCadicaAnnotatedOnly] = useState(true);
-  const [researchDataset, setResearchDataset] = useState('arcade');
+  const [researchDataset, setResearchDataset] = useState('synthetic');
   const [researchQuery, setResearchQuery] = useState('');
   const [researchOffset, setResearchOffset] = useState(0);
   const [researchLoading, setResearchLoading] = useState(false);
@@ -195,7 +195,7 @@ export default function ExplainableAI() {
     getCases()
       .then(result => {
         if (!active) return;
-        const records = result?.cases || [];
+        const records = [...(result?.cases || [])].sort((a, b) => String(a.id).localeCompare(String(b.id)));
         setCases(records);
         if (routeCaseId) setSelectedId(routeCaseId);
         else if (!selectedId) setSelectedId(records[0]?.id || '');
@@ -329,8 +329,8 @@ export default function ExplainableAI() {
     const query = researchQuery.trim().toLowerCase();
     return arcadeSamples.filter(item => !query || `${item.caseId} ${item.patientId} ${item.region} ${item.vessel} ${item.status}`.toLowerCase().includes(query));
   }, [arcadeSamples, researchQuery]);
-  const researchTotal = researchDataset === 'arcade' ? filteredArcadeSamples.length : cadicaTotal;
-  const visibleResearchSamples = researchDataset === 'arcade'
+  const researchTotal = researchDataset === 'synthetic' ? filteredArcadeSamples.length : cadicaTotal;
+  const visibleResearchSamples = researchDataset === 'synthetic'
     ? filteredArcadeSamples.slice(researchOffset, researchOffset + 100)
     : cadicaSamples;
 
@@ -527,17 +527,17 @@ export default function ExplainableAI() {
 
       <section id="research-dataset-explorer" className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div><h2 className="text-sm font-bold text-slate-900">Research dataset explorer</h2><p className="mt-1 text-xs text-slate-500">Open an ARCade or CADICA frame in this Explainable AI viewer.</p></div>
+          <div><h2 className="text-sm font-bold text-slate-900">Research dataset explorer</h2><p className="mt-1 text-xs text-slate-500">Open a bundled synthetic frame or an optional CADICA frame in this Explainable AI viewer.</p></div>
           <span className="rounded-full bg-sky-50 px-2.5 py-1 text-[10px] font-semibold text-sky-800">{researchTotal.toLocaleString()} matching samples</span>
         </div>
         <form onSubmit={handleResearchSearch} className="mt-3 grid gap-2 sm:grid-cols-[150px_minmax(0,1fr)_auto]">
           <label className="sr-only" htmlFor="research-dataset">Research dataset</label>
           <select id="research-dataset" value={researchDataset} onChange={handleResearchDatasetChange} className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-xs font-semibold text-slate-800">
-            <option value="arcade">ARCade</option>
+            <option value="synthetic">Synthetic 675-case dataset</option>
             <option value="cadica">CADICA</option>
           </select>
           <label className="sr-only" htmlFor="research-search">Search research samples</label>
-          <input id="research-search" value={researchQuery} onChange={event => { setResearchQuery(event.target.value); setResearchOffset(0); }} placeholder={researchDataset === 'arcade' ? 'Search ARCade case, task, or split' : 'Search CADICA patient, video, or frame'} className="rounded-lg border border-slate-300 px-3 py-2.5 text-xs text-slate-900 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-100" />
+          <input id="research-search" value={researchQuery} onChange={event => { setResearchQuery(event.target.value); setResearchOffset(0); }} placeholder={researchDataset === 'synthetic' ? 'Search synthetic case, vessel, or split' : 'Search CADICA patient, video, or frame'} className="rounded-lg border border-slate-300 px-3 py-2.5 text-xs text-slate-900 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-100" />
           <button type="submit" className="rounded-lg border border-slate-300 px-3 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">Search samples</button>
         </form>
         {researchDataset === 'cadica' && <label className="mt-3 flex items-center gap-2 text-xs text-slate-700">
@@ -568,7 +568,7 @@ export default function ExplainableAI() {
           <span className="mt-4 text-[10px] text-slate-500">{researchTotal ? `${Math.floor(researchOffset / 100) + 1} / ${Math.ceil(researchTotal / 100)}` : '0 samples'}</span>
           <button type="button" onClick={() => handleResearchPage(researchOffset + 100)} disabled={researchLoading || researchOffset + 100 >= researchTotal} className="mt-4 rounded-lg border border-slate-300 px-3 py-2.5 text-xs font-semibold text-slate-700 disabled:opacity-40">Next</button>
         </div>
-        <p className="mt-3 text-[10px] leading-4 text-slate-500">ARCade samples have polygon labels. CADICA provides image frames and lesion bounding-box references on annotated frames; its reference boxes are not model predictions. CADICA segmentation views are cross-dataset ARCade model research outputs.</p>
+        <p className="mt-3 text-[10px] leading-4 text-slate-500">The bundled 675-case source is deterministic synthetic research data with masks and centerlines. CADICA is optional third-party data; when available, its reference boxes are not model predictions.</p>
       </section>
 
       <section className="grid gap-5 xl:grid-cols-[minmax(0,1.7fr)_minmax(320px,0.8fr)]">

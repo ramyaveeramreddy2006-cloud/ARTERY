@@ -628,7 +628,6 @@ function FeatureOverview() {
 function FeatureContent({ slug }) {
   const [rotation, setRotation] = useState(-12);
   const [zoom, setZoom] = useState(1);
-  const severity = 55;
   const [activeRegion, setActiveRegion] = useState('A');
   const [selectedCandidate, setSelectedCandidate] = useState('');
   const [endpoint, setEndpoint] = useState('https://pacs.example.org/dicom-web');
@@ -668,6 +667,11 @@ function FeatureContent({ slug }) {
   const feature = FEATURES.find(item => item.slug === slug);
   const Icon = feature.icon;
   const candidates = analysis?.candidate_regions || [];
+  const severity = Math.min(100, Math.max(1, Number(
+    analysis?.narrowing_percentage
+    ?? analysis?.candidate_regions?.[0]?.estimated_narrowing_percent
+    ?? 55,
+  )));
   const modelCandidates = modelComparison?.deep_learning_comparison?.models
     || modelReports?.segmentation_deep_learning?.models
     || [];
@@ -685,7 +689,7 @@ function FeatureContent({ slug }) {
     getCases()
       .then(result => {
         if (!active) return;
-        const records = result?.cases || [];
+        const records = [...(result?.cases || [])].sort((a, b) => String(a.id).localeCompare(String(b.id)));
         setCases(records);
         setCaseId(current => current || records[0]?.id || '');
       })
