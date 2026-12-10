@@ -8,7 +8,7 @@ import requests
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-DEFAULT_API_URL = "http://127.0.0.1:8000/api"
+DEFAULT_API_URL = "https://artery-api.onrender.com/api"
 REQUEST_TIMEOUT = (5, 120)
 
 st.set_page_config(page_title="ArteryVision", page_icon="🫀", layout="wide")
@@ -89,18 +89,46 @@ def login_page() -> None:
     st.caption("Research imaging workspace · authenticated FastAPI backend")
     if not connection_status():
         return
-    with st.form("login"):
-        email = st.text_input("Email")
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Sign in", type="primary")
-    if submitted:
-        try:
-            result = api_request("/auth/login", method="POST", payload={"email": email, "password": password})
-            st.session_state.token = result["token"]
-            st.session_state.user = result["user"]
-            st.rerun()
-        except RuntimeError as exc:
-            st.error(str(exc))
+    login_tab, register_tab = st.tabs(["Sign in", "Register"])
+    with login_tab:
+        with st.form("login"):
+            email = st.text_input("Email")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in", type="primary")
+        if submitted:
+            try:
+                result = api_request("/auth/login", method="POST", payload={"email": email, "password": password})
+                st.session_state.token = result["token"]
+                st.session_state.user = result["user"]
+                st.rerun()
+            except RuntimeError as exc:
+                st.error(str(exc))
+    with register_tab:
+        with st.form("register"):
+            full_name = st.text_input("Full name")
+            email = st.text_input("Email", key="register_email")
+            password = st.text_input("Password", type="password", key="register_password")
+            phone = st.text_input("Phone")
+            role = st.selectbox("Role", ("Patient", "Doctor", "Radiologist / Clinician", "Medical Researcher", "Data Scientist / ML Engineer"))
+            invite_code = st.text_input("Hospital invitation code", help="Required for clinician and researcher roles.")
+            submitted = st.form_submit_button("Create account", type="primary")
+        if submitted:
+            try:
+                result = api_request(
+                    "/auth/register",
+                    method="POST",
+                    payload={
+                        "fullName": full_name,
+                        "email": email,
+                        "password": password,
+                        "phone": phone,
+                        "role": role,
+                        "hospitalInviteCode": invite_code,
+                    },
+                )
+                st.success(result.get("message", "Registration complete. Sign in to continue."))
+            except RuntimeError as exc:
+                st.error(str(exc))
 
 
 def dashboard_page() -> None:

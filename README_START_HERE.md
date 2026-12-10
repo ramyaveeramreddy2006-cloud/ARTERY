@@ -53,7 +53,7 @@ $env:ARTERY_API_URL = "http://127.0.0.1:8000/api"
 .\.venv\Scripts\python.exe -m streamlit run .\streamlit_app.py
 ```
 
-For Streamlit Community Cloud, deploy the root `streamlit_app.py` from the GitHub repository and add `ARTERY_API_URL = "https://<your-api-host>/api"` in the app's Secrets. The FastAPI backend, persistent database, and uploads must be hosted separately on a secured HTTPS service; a Streamlit Cloud app cannot connect to your PC's localhost. No cloud backend or Streamlit deployment is provisioned by this repository. Use synthetic/demo records only unless your hosting arrangement is explicitly approved for protected health information.
+For Streamlit Community Cloud, deploy the root `streamlit_app.py` from the GitHub repository. It defaults to `https://artery-api.onrender.com/api`; an optional `ARTERY_API_URL` secret overrides that URL. The FastAPI backend, persistent database, and uploads must be hosted separately on a secured HTTPS service; a Streamlit Cloud app cannot connect to your PC's localhost. Use synthetic/demo records only unless your hosting arrangement is explicitly approved for protected health information.
 
 ### Deploy the backend on Render
 
