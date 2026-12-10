@@ -17,6 +17,7 @@ __pycache__/
 .env.local
 .env.*
 .env.*.local
+.streamlit/secrets.toml
 !.env.docker.example
 artery-ai-frontend/.env
 artery-ai-frontend/.env.local

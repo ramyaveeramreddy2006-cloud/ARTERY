@@ -34,6 +34,27 @@ cd ..
 
 `START_APP.bat` checks/starts the API and launches the web portal. It does not retrain models on each launch; use `START_PIPELINE.bat` when you intentionally want to refresh training and evaluation reports. Open the URL printed by Vite (usually <http://127.0.0.1:3000>, or a later port if 3000 is occupied). The API and interactive docs are at <http://127.0.0.1:8000/api/health> and <http://127.0.0.1:8000/docs>. Leave the service windows open. New members register before signing in; the public doctor access directory provides 10 demo clinician accounts for local evaluation.
 
+## Optional Streamlit interface
+
+The root `streamlit_app.py` provides a separate Streamlit UI for the FastAPI service, including case intake and analysis, reports, model status, PACS, hospital administration, security/audit, and operations. It does not replace or host the API. For local use, start the API in one PowerShell window:
+
+```powershell
+Set-Location C:\html\Artery_Medical_Final_Complete\Artery_Medical
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000
+```
+
+In a second window, install the Streamlit dependencies and start the UI:
+
+```powershell
+Set-Location C:\html\Artery_Medical_Final_Complete\Artery_Medical
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:ARTERY_API_URL = "http://127.0.0.1:8000/api"
+.\.venv\Scripts\python.exe -m streamlit run .\streamlit_app.py
+```
+
+For Streamlit Community Cloud, deploy the root `streamlit_app.py` from the GitHub repository and add `ARTERY_API_URL = "https://<your-api-host>/api"` in the app's Secrets. The FastAPI backend, persistent database, and uploads must be hosted separately on a secured HTTPS service; a Streamlit Cloud app cannot connect to your PC's localhost. No cloud backend or Streamlit deployment is provisioned by this repository. Use synthetic/demo records only unless your hosting arrangement is explicitly approved for protected health information.
+
 ## Main workflows
 
 - Dashboard: registry status, dataset preview, segmentation comparison, and measured performance reports.
