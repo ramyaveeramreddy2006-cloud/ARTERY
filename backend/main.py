@@ -71,6 +71,7 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BASE_DIR.parent
 DATASET_DIR = PROJECT_ROOT / "dataset"
+DEMO_DATASET_DIR = PROJECT_ROOT / "dataset_demo"
 IMAGES_DIR = DATASET_DIR / "images"
 TRAINING_DIR = PROJECT_ROOT / "training"
 _ARCADE_INDEX = None
@@ -941,6 +942,123 @@ def seed_initial_cases(c):
             "INSERT OR IGNORE INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,?,?,0,?)",
             ("NOTIF-INF-01", "system_ready", "Infosys Artery AI Engine Online", "The local analysis service is ready. Review each case's measured results and model status in the case workspace.", "INF-CAS-0003", "INF-PAT-1003", now_iso())
         )
+        return
+
+    demo_manifest = DEMO_DATASET_DIR / "manifest.csv"
+    if not demo_manifest.exists():
+        print("[Infosys Artery AI] No bundled case manifest is available; database seeding skipped.")
+        return
+
+    import pandas as pd
+
+    demo_df = pd.read_csv(demo_manifest)
+    demo_images = DEMO_DATASET_DIR / "images"
+    for _, row in demo_df.iterrows():
+        case_id = str(row["case_id"])
+        patient_id = f"DEMO-PAT-{case_id.split('-')[-1]}"
+        image_name = Path(str(row["image"])).name
+        image_path = demo_images / image_name
+        if not image_path.is_file():
+            continue
+        c.execute(
+            """INSERT OR IGNORE INTO patients(
+                   patient_id,age,gender,medical_history,risk_factors_json,hospital_id,created_at
+               ) VALUES(?,?,?,?,?,?,?)""",
+            (patient_id, 55, "Not Specified", "Synthetic demo case; not a patient record.",
+             json.dumps(["Synthetic demo data"]), "HOSP-DEFAULT", now_iso()),
+        )
+        file_info = {
+            "fileName": image_name,
+            "fileType": "Synthetic angiography illustration",
+            "uploadedAt": now_iso(),
+            "uploadStatus": "Completed",
+            "preprocessingStatus": "Synthetic demo data; research use only",
+            "demoDataset": True,
+        }
+        c.execute(
+            """INSERT OR IGNORE INTO scans(
+                   id,patient_id,modality,anatomical_region,scan_date,clinical_notes,status,
+                   model_version,file_info_json,file_path,hospital_id,created_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                case_id,
+                patient_id,
+                "Synthetic angiography",
+                "Coronary Arteries",
+                datetime.now().date().isoformat(),
+                "Bundled synthetic demonstration case. Not a patient record.",
+                "Pending",
+                "Infosys-ArteryNet-v2.4",
+                json.dumps(file_info),
+                str(image_path),
+                "HOSP-DEFAULT",
+                now_iso(),
+            ),
+        )
+
+    for case_id in demo_df["case_id"].head(3):
+        image_path = demo_images / Path(str(demo_df.loc[demo_df["case_id"] == case_id, "image"].iloc[0])).name
+        if not image_path.is_file():
+            continue
+        try:
+            result = ai_engine_instance.analyze_scan(str(image_path), {"case_id": str(case_id)})
+            c.execute("UPDATE scans SET status='Completed' WHERE id=?", (str(case_id),))
+            c.execute(
+                """INSERT OR REPLACE INTO segmentation_results(
+                       id,scan_id,dice_score,iou_score,stenosis_detected,severity,
+                       narrowing_percentage,ref_diameter_mm,min_diameter_mm,confidence_score,
+                       inference_time_ms,recommendations_json,visualizations_json,created_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    f"SEG-{case_id}", str(case_id), result["dice_score"], result["iou_score"],
+                    None if result["stenosis_detected"] is None else int(result["stenosis_detected"]),
+                    result["severity"], result["narrowing_percentage"], result["reference_diameter_mm"],
+                    result["min_diameter_mm"], result["confidence_score"], result["inference_time_ms"],
+                    json.dumps(result["clinical_recommendations"]),
+                    json.dumps({
+                        **result["visualizations"],
+                        "candidate_regions": result["candidate_regions"],
+                        "stenosis_detection_pipeline": result["stenosis_detection_pipeline"],
+                        "explainability": result["explainability"],
+                        "model_version": result["model_version"],
+                        "analysis_pipeline_version": result["analysis_pipeline_version"],
+                    }),
+                    now_iso(),
+                ),
+            )
+            c.execute(
+                """INSERT OR IGNORE INTO reports(
+                       id,scan_id,status,summary,author,severity,narrowing_percentage,created_at
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    f"REP-{case_id}",
+                    str(case_id),
+                    "Completed",
+                    "Synthetic demonstration analysis completed. This is not a patient result or a calibrated clinical measurement.",
+                    "Infosys ArteryNet AI Diagnostic System",
+                    result["severity"],
+                    result["narrowing_percentage"],
+                    now_iso(),
+                ),
+            )
+        except Exception as exc:
+            print(f"[Infosys Artery AI] Could not pre-analyze demo case {case_id}: {exc}")
+
+    c.execute(
+        """INSERT OR IGNORE INTO notifications(
+               id,type,title,message,case_id,patient_id,hospital_id,read,created_at
+           ) VALUES(?,?,?,?,?,?,?,0,?)""",
+        (
+            "NOTIF-DEMO-READY",
+            "system_ready",
+            "Synthetic demo dataset ready",
+            "Eight bundled synthetic cases are available for demonstration. They are not patient records.",
+            str(demo_df.iloc[0]["case_id"]),
+            f"DEMO-PAT-{str(demo_df.iloc[0]['case_id']).split('-')[-1]}",
+            "HOSP-DEFAULT",
+            now_iso(),
+        ),
+    )
 
 def refresh_legacy_analysis_results(c):
     """Replace earlier placeholder overlap values and heatmaps for bundled scans."""

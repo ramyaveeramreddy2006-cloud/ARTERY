@@ -24,6 +24,7 @@ RUN pip install --no-cache-dir \
     "torch==2.7.1+cpu"
 COPY --chown=10001:10001 backend /app/backend
 COPY --chown=10001:10001 dataset /app/dataset
+COPY --chown=10001:10001 dataset_demo /app/dataset_demo
 COPY --chown=10001:10001 training /app/training
 RUN mkdir -p /app/data/uploads /tmp/artery \
     && chown -R 10001:10001 /app/data /app/training /tmp/artery \
