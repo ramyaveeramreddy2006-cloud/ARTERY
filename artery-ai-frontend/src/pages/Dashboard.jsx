@@ -55,6 +55,7 @@ export default function Dashboard() {
   const [loadError, setLoadError] = useState('');
   const [segmentationReport, setSegmentationReport] = useState(null);
   const [generatingReport, setGeneratingReport] = useState(false);
+  const [reportMessage, setReportMessage] = useState('');
   const [appointments, setAppointments] = useState([]);
   const [reports, setReports] = useState([]);
   const [reportLoadError, setReportLoadError] = useState('');

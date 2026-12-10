@@ -46,6 +46,88 @@ export async function getApiHealth() {
   return response.json();
 }
 
+export async function getEnterpriseAccess() {
+  return request('/enterprise/access');
+}
+
+export async function getEnterpriseHospitals() {
+  return request('/enterprise/hospitals');
+}
+
+export async function createEnterpriseHospital(hospital) {
+  return request('/enterprise/hospitals', { method: 'POST', body: JSON.stringify(hospital) });
+}
+
+export async function getHospitalMembers(hospitalId) {
+  return request(`/enterprise/hospitals/${encodeURIComponent(hospitalId)}/members`);
+}
+
+export async function getHospitalInvites(hospitalId) {
+  return request(`/enterprise/hospitals/${encodeURIComponent(hospitalId)}/invites`);
+}
+
+export async function createHospitalInvite(hospitalId, invitation) {
+  return request(`/enterprise/hospitals/${encodeURIComponent(hospitalId)}/invites`, {
+    method: 'POST',
+    body: JSON.stringify(invitation),
+  });
+}
+
+export async function revokeHospitalInvite(inviteId) {
+  return request(`/enterprise/hospital-invites/${encodeURIComponent(inviteId)}/revoke`, { method: 'POST' });
+}
+
+export async function getSecurityStatus() {
+  return request('/security/status');
+}
+
+export async function getSecuritySessions() {
+  return request('/security/sessions');
+}
+
+export async function revokeSecuritySession(sessionId) {
+  return request(`/security/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+}
+
+export async function revokeOtherSecuritySessions() {
+  return request('/security/sessions/revoke-others', { method: 'POST' });
+}
+
+export async function getSecurityAudit(limit = 100) {
+  const query = new URLSearchParams({ limit: String(limit) });
+  return request(`/security/audit?${query}`);
+}
+
+export async function getPacsStatus() {
+  return request('/pacs/status');
+}
+
+export async function searchPacsStudies(patientId = '', limit = 50) {
+  return request('/pacs/studies', {
+    method: 'POST',
+    body: JSON.stringify({ patientId, limit }),
+  });
+}
+
+export async function importPacsStudy(studyInstanceUID) {
+  return request('/pacs/import', {
+    method: 'POST',
+    body: JSON.stringify({ studyInstanceUID }),
+  });
+}
+
+export async function downloadPacsArchive(caseId) {
+  const headers = new Headers();
+  if (token()) headers.set('Authorization', `Bearer ${token()}`);
+  const response = await fetch(`${API_BASE}/cases/${encodeURIComponent(caseId)}/pacs-archive`, { headers });
+  if (!response.ok) {
+    const contentType = response.headers.get('content-type') || '';
+    const payload = contentType.includes('application/json') ? await response.json() : await response.text();
+    throw new Error(payload?.detail || `Archive download failed (${response.status})`);
+  }
+  return response.blob();
+}
+
 export async function login(credentials) {
   return saveAuth(await request('/auth/login', { method: 'POST', body: JSON.stringify(credentials) }));
 }

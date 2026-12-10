@@ -3,11 +3,14 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
+    env_file:
+      - .env
     environment:
       ARTERY_SECRET_KEY: ${ARTERY_SECRET_KEY:?Set ARTERY_SECRET_KEY in .env}
       ARTERY_DB_PATH: /app/data/artery_ai.db
       ARTERY_UPLOAD_DIR: /app/data/uploads
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      ARTERY_ENTERPRISE_ADMIN_EMAILS: ${ARTERY_ENTERPRISE_ADMIN_EMAILS:-}
       ARTERY_SMTP_HOST: ${ARTERY_SMTP_HOST:-}
       ARTERY_SMTP_PORT: ${ARTERY_SMTP_PORT:-587}
       ARTERY_SMTP_USERNAME: ${ARTERY_SMTP_USERNAME:-}

@@ -2,6 +2,8 @@ import React from 'react';
 import { NavLink } from 'react-router-dom';
 import {
   Activity,
+  Brain,
+  Box,
   BarChart3,
   Bell,
   CalendarDays,
@@ -21,14 +23,36 @@ import {
   Users,
   Trophy,
   ScanLine,
+  Video,
+  Building2,
+  ShieldCheck,
+  Server,
 } from 'lucide-react';
 
 const WORKSPACE_ITEMS = [
   { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, end: true },
+  { path: '/feature-lab', label: 'Advanced Feature Lab', icon: Box, end: true },
+  { path: '/feature-lab/coronary-3d', label: '3D Coronary', icon: Box, end: true },
+  { path: '/feature-lab/stenosis-3d', label: '3D Narrowing', icon: Activity, end: true },
+  { path: '/feature-lab/qca', label: 'QCA Analysis', icon: ScanLine, end: true },
+  { path: '/feature-lab/explainability', label: 'Explainable AI', icon: Brain, end: true },
+  { path: '/feature-lab/lesion-detection', label: 'Lesion Review', icon: ScanLine, end: true },
+  { path: '/feature-lab/ensemble', label: 'Model Ensemble', icon: BarChart3, end: true },
+  { path: '/feature-lab/uncertainty', label: 'Uncertainty Review', icon: Bell, end: true },
+  { path: '/feature-lab/multiview', label: 'Multi-View', icon: Image, end: true },
+  { path: '/feature-lab/treatment-comparison', label: 'Before / After', icon: History, end: true },
+  { path: '/pacs-integration', label: 'PACS & DICOM', icon: ScanLine },
+  { path: '/hospital-management', label: 'Hospital Management', icon: Building2 },
+  { path: '/security-audit', label: 'Security & Audit', icon: ShieldCheck },
+  { path: '/deployment-operations', label: 'Deployment & Operations', icon: Server },
   { path: '/feature-management', label: 'Feature Management', icon: Flag },
   { path: '/cases', label: 'Cases', icon: FolderKanban, end: true },
   { path: '/patients', label: 'Patients', icon: Users },
   { path: '/ai-analysis', label: 'Image Analysis', icon: Activity },
+  { path: '/clinical-decision-support', label: 'Clinical Decision Support', icon: Brain },
+  { path: '/patient-health-timeline', label: 'Patient Health Timeline', icon: History },
+  { path: '/telemedicine', label: 'Telemedicine', icon: Video },
+  { path: '/smart-alerts', label: 'Smart Alerts', icon: Bell },
   { path: '/xrays', label: 'Angiography Viewer', icon: Image },
   { path: '/stenosis-visualization', label: 'Segmentation & Visualization', icon: Activity },
   { path: '/upload', label: 'Upload Scan', icon: UploadCloud },
@@ -52,13 +76,20 @@ const PATIENT_ITEMS = [
   { path: '/messages', label: 'Messages', icon: MessageSquare },
   { path: '/patient-medical-reports', label: 'Medical Reports', icon: FileBarChart2 },
   { path: '/patient-history', label: 'Report History', icon: History },
+  { path: '/patient-health-timeline', label: 'Health Timeline', icon: History },
+  { path: '/telemedicine', label: 'Telemedicine', icon: Video },
+  { path: '/smart-alerts', label: 'Smart Alerts', icon: Bell },
   { path: '/notifications', label: 'Alerts', icon: Bell },
   { path: '/profile', label: 'Settings', icon: UserRound },
 ];
 
-export default function Sidebar({ isOpen, onClose, unreadCount = 0, user, featureManagementAllowed = false }) {
+export default function Sidebar({ isOpen, onClose, unreadCount = 0, user, featureManagementAllowed = false, enterpriseManagementAllowed = false }) {
   const isPatient = user?.role?.toLowerCase() === 'patient';
-  const items = isPatient ? PATIENT_ITEMS : WORKSPACE_ITEMS.filter(item => item.path !== '/feature-management' || featureManagementAllowed);
+  const items = isPatient ? PATIENT_ITEMS : WORKSPACE_ITEMS.filter(item => {
+    if (item.path === '/feature-management') return featureManagementAllowed;
+    if (item.path === '/hospital-management') return enterpriseManagementAllowed;
+    return true;
+  });
 
   return <nav aria-label="Main navigation" className="sticky top-16 z-20 border-b border-slate-200 bg-white">
     <div className={`mx-auto flex max-w-[1600px] gap-1 overflow-x-auto px-3 py-2 sm:px-5 ${isOpen ? 'flex-wrap' : ''}`}>
@@ -73,7 +104,7 @@ export default function Sidebar({ isOpen, onClose, unreadCount = 0, user, featur
         >
           <Icon size={15}/>
           <span>{item.label}</span>
-          {item.path === '/notifications' && unreadCount > 0 && <span className="rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] text-white">{unreadCount}</span>}
+          {['/notifications', '/smart-alerts'].includes(item.path) && unreadCount > 0 && <span className="rounded-full bg-rose-600 px-1.5 py-0.5 text-[10px] text-white">{unreadCount}</span>}
         </NavLink>;
       })}
     </div>

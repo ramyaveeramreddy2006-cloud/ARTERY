@@ -20,6 +20,7 @@ export default function Register() {
     password: '',
     confirmPassword: '',
     role: initialRole,
+    hospitalInviteCode: '',
   });
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
@@ -44,8 +45,8 @@ export default function Register() {
 
     if (!formData.password) {
       errs.password = 'Password is required';
-    } else if (formData.password.length < 8) {
-      errs.password = 'Password must be at least 8 characters';
+    } else if (formData.password.length < 10) {
+      errs.password = 'Password must be at least 10 characters';
     } else if (!/(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])/.test(formData.password)) {
       errs.password = 'Password must contain uppercase, lowercase, and a number';
     }
@@ -72,8 +73,8 @@ export default function Register() {
 
     setLoading(true);
     try {
-      await register(formData);
-      navigate(formData.role === 'Patient' ? '/patient-login' : '/login', { state: { registered: true, email: formData.email } });
+      const result = await register(formData);
+      navigate(result.role === 'Patient' ? '/patient-login' : '/login', { state: { registered: true, email: formData.email } });
     } catch (err) {
       setSubmitError(err.message || 'Registration failed. Please check form details.');
     } finally {
@@ -92,7 +93,7 @@ export default function Register() {
           {formData.role === 'Patient' ? 'Create a Patient Account' : formData.role ? 'Create a Clinical Team Account' : 'Create an Artery AI Account'}
         </h1>
         <p className="mt-1 text-sm text-slate-500">
-          {formData.role === 'Patient' ? 'Register to find doctors, contact hospitals, and manage appointments' : 'Choose a patient or clinical team account to continue'}
+          {formData.role === 'Patient' ? 'Register to find doctors, contact hospitals, and manage appointments' : 'A hospital invitation is required for clinical and research accounts'}
         </p>
       </div>
 
@@ -102,7 +103,7 @@ export default function Register() {
           <div className="mb-6 pb-4 border-b border-slate-100">
             <h2 className="text-lg font-semibold text-slate-800">{formData.role === 'Patient' ? 'Patient Registration' : formData.role ? 'Practitioner Registration' : 'Choose your account type'}</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {formData.role === 'Patient' ? 'Your patient account gives you access to doctor contacts, hospital search, and appointments.' : 'Patient accounts can browse doctors and request appointments. Clinical accounts access the medical workflow.'}
+              {formData.role === 'Patient' ? 'Patient accounts can join the default hospital. Use a valid invitation to join another hospital.' : 'An invitation code determines your hospital and assigned clinical role.'}
             </p>
           </div>
 
@@ -144,7 +145,7 @@ export default function Register() {
             />
 
             <Select
-              label="I am registering as"
+              label="Requested account role"
               id="register-role"
               options={ROLES}
               value={formData.role}
@@ -153,20 +154,32 @@ export default function Register() {
               required
             />
 
+            <Input
+              label={`Hospital invitation code${formData.role === 'Patient' ? ' (optional)' : ''}`}
+              id="register-hospital-invite"
+              type="password"
+              autoComplete="off"
+              placeholder="Required for clinician or researcher access"
+              value={formData.hospitalInviteCode}
+              onChange={(e) => setFormData({ ...formData, hospitalInviteCode: e.target.value })}
+              required={formData.role !== 'Patient'}
+              helperText="Clinician and researcher accounts need a single-use invitation that assigns their hospital and role."
+            />
+
             {formData.role === 'Patient' && <div className="rounded-lg border border-sky-100 bg-sky-50 px-3 py-2.5 text-xs leading-relaxed text-sky-900">Patient portal includes available doctor contact details, appointment requests, and nearby hospital search after sign-in.</div>}
 
             <Input
               label="Password"
               id="register-password"
               type={showPassword ? 'text' : 'password'}
-              placeholder="At least 8 characters (mixed case + number)"
+              placeholder="At least 10 characters (mixed case + number)"
               value={formData.password}
               onChange={(e) => setFormData({ ...formData, password: e.target.value })}
               error={errors.password}
               required
               rightIcon={showPassword ? EyeOff : Eye}
               onRightIconClick={() => setShowPassword(!showPassword)}
-              helperText="Min 8 characters, uppercase, lowercase, and a number"
+              helperText="Min 10 characters, uppercase, lowercase, and a number"
             />
 
             <Input

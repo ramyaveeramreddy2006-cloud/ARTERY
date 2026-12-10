@@ -1,10 +1,10 @@
 {
   "organization": "Infosys Healthcare & Life Sciences AI Lab",
   "benchmark_suite": "Infosys Artery AI Held-Out Validation",
-  "timestamp": "2026-11-25T16:27:07Z",
+  "timestamp": "2026-11-28T13:34:28Z",
   "test_cases_count": 135,
   "split_method": "Deterministic severity-stratified 70/10/20 train/validation/test split (seed 42); classifier inputs use scans only.",
-  "evaluation_duration_seconds": 14.21,
+  "evaluation_duration_seconds": 22.65,
   "metrics": {
     "stenosis_detection": {
       "accuracy": 0.9778,

@@ -39,7 +39,7 @@ export default function CreateCase() {
     riskFactors: [],
     clinicalNotes: '',
 
-    // Case Information
+    
     caseId: `CAS-2024-${Math.floor(100 + Math.random() * 900)}`,
     modality: IMAGING_MODALITIES[0],
     scanDate: new Date().toISOString().split('T')[0],
@@ -104,7 +104,7 @@ export default function CreateCase() {
     setLoading(true);
     try {
       const created = await createCase(formData);
-      // Navigate to the newly created Case Details page per flow
+    
       navigate(`/cases/${created.id}`);
     } catch (err) {
       setServerError(err.message || 'Failed to create case record.');

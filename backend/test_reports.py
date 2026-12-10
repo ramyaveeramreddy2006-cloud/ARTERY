@@ -21,7 +21,7 @@ class ReportApiTests(unittest.TestCase):
                     );
                     CREATE TABLE scans (
                         id TEXT, patient_id TEXT, modality TEXT, anatomical_region TEXT,
-                        scan_date TEXT, model_version TEXT
+                        scan_date TEXT, model_version TEXT, hospital_id TEXT
                     );
                     CREATE TABLE segmentation_results (
                         scan_id TEXT, severity TEXT, narrowing_percentage REAL,
@@ -30,13 +30,18 @@ class ReportApiTests(unittest.TestCase):
                         inference_time_ms REAL, recommendations_json TEXT,
                         visualizations_json TEXT, created_at TEXT
                     );
+                    CREATE TABLE audit_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT,
+                        hospital_id TEXT, action TEXT, entity_type TEXT, entity_id TEXT,
+                        created_at TEXT
+                    );
                     INSERT INTO reports VALUES(
                         'REP-1', 'CASE-1', 'Pending Review', 'Research candidate summary',
                         'Artery AI', NULL, NULL, '2026-11-18T10:00:00+00:00'
                     );
                     INSERT INTO scans VALUES(
                         'CASE-1', 'PAT-1', 'DSA Angiography', 'Coronary Artery',
-                        '2026-11-18', 'model-1'
+                        '2026-11-18', 'model-1', 'HOSP-DEFAULT'
                     );
                     INSERT INTO segmentation_results VALUES(
                         'CASE-1', NULL, NULL, 0.57, 0.40, NULL, NULL, NULL, 0.72,
@@ -48,7 +53,7 @@ class ReportApiTests(unittest.TestCase):
                 )
 
             with patch.object(main, "DB_PATH", database):
-                reports = main.get_reports(user={"role": "Doctor"})
+                reports = main.get_reports(user={"role": "Doctor", "hospital_id": "HOSP-DEFAULT"})
 
             gc.collect()
 

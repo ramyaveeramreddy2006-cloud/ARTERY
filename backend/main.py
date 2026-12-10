@@ -24,8 +24,11 @@ import smtplib
 import ssl
 import time
 import threading
+import zipfile
 from collections import defaultdict
 from email.message import EmailMessage
+from email.parser import BytesParser
+from email.policy import default as email_policy_default
 from functools import lru_cache
 import numpy as np
 import cv2
@@ -34,6 +37,9 @@ from scipy import ndimage as ndi
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Any, Literal
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Header, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -506,26 +512,160 @@ def run_arcade_analysis(case_id):
 def rowdict(row):
     return dict(row) if row else None
 
+def enterprise_admin_access(user):
+    allowed_emails = {
+        email.strip().lower()
+        for email in os.getenv("ARTERY_ENTERPRISE_ADMIN_EMAILS", "").split(",")
+        if email.strip()
+    }
+    return str(user.get("role", "")).lower() == "administrator" or str(user.get("email", "")).lower() in allowed_emails
+
+def require_enterprise_admin(user):
+    if not enterprise_admin_access(user):
+        raise HTTPException(403, "Enterprise administration is restricted. Add your account email to ARTERY_ENTERPRISE_ADMIN_EMAILS.")
+
+def hospital_id_for(user):
+    hospital_id = user.get("hospital_id")
+    if not hospital_id:
+        raise HTTPException(403, "This account is not assigned to a hospital.")
+    return hospital_id
+
+def require_case_in_hospital(c, case_id, user):
+    row = c.execute(
+        "SELECT * FROM scans WHERE id=? AND hospital_id=?",
+        (case_id, hospital_id_for(user)),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Case not found")
+    return row
+
+def log_audit(c, user, action, entity_type=None, entity_id=None, created_at=None):
+    c.execute(
+        "INSERT INTO audit_logs(user_id,hospital_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?,?)",
+        (user.get("id"), user.get("hospital_id"), action, entity_type, entity_id, created_at or now_iso()),
+    )
+
+def pacs_configuration(hospital_id):
+    env_prefix = "ARTERY_PACS_" + re.sub(r"[^A-Za-z0-9]", "_", hospital_id).upper()
+    base_url = os.getenv(f"{env_prefix}_BASE_URL", "").strip().rstrip("/")
+    if not base_url:
+        raise HTTPException(503, f"Configure {env_prefix}_BASE_URL for this hospital before connecting.")
+    parts = urlsplit(base_url)
+    if parts.username or parts.password or parts.query or parts.fragment or not parts.hostname:
+        raise HTTPException(503, "The PACS base URL must not contain credentials, query parameters, or fragments.")
+    if parts.scheme != "https":
+        local_hosts = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+        local_http_allowed = os.getenv(f"{env_prefix}_ALLOW_HTTP_LOCAL", "false").lower() == "true"
+        if parts.scheme != "http" or parts.hostname.lower() not in local_hosts or not local_http_allowed:
+            raise HTTPException(503, "The PACS endpoint must use HTTPS. HTTP is allowed only for explicitly enabled local testing.")
+    auth_type = os.getenv(f"{env_prefix}_AUTH_TYPE", "none").strip().lower()
+    headers = {"Accept": "application/dicom+json"}
+    if auth_type == "basic":
+        username = os.getenv(f"{env_prefix}_USERNAME", "")
+        password = os.getenv(f"{env_prefix}_PASSWORD", "")
+        if not username or not password:
+            raise HTTPException(503, f"Configure {env_prefix}_USERNAME and {env_prefix}_PASSWORD in the backend environment.")
+        credentials = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+        headers["Authorization"] = f"Basic {credentials}"
+    elif auth_type == "bearer":
+        token = os.getenv(f"{env_prefix}_TOKEN", "")
+        if not token:
+            raise HTTPException(503, f"Configure {env_prefix}_TOKEN in the backend environment.")
+        headers["Authorization"] = f"Bearer {token}"
+    elif auth_type != "none":
+        raise HTTPException(503, f"{env_prefix}_AUTH_TYPE must be none, basic, or bearer.")
+    return {"base_url": base_url, "headers": headers, "auth_type": auth_type}
+
+def pacs_http_get(hospital_id, path, params=None, accept="application/dicom+json", max_bytes=8 * 1024 * 1024):
+    config = pacs_configuration(hospital_id)
+    query = urlencode(params or [], doseq=True)
+    url = config["base_url"] + "/" + path.lstrip("/")
+    if query:
+        url += "?" + query
+    headers = {**config["headers"], "Accept": accept}
+    request = Request(url, headers=headers, method="GET")
+    class RejectPacsRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, response_headers, newurl):
+            return None
+
+    opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), RejectPacsRedirect)
+    try:
+        with opener.open(request, timeout=20) as response:
+            if urlsplit(response.geturl()).netloc.lower() != urlsplit(config["base_url"]).netloc.lower():
+                raise HTTPException(502, "The PACS endpoint redirected to an unconfigured host; request blocked.")
+            content_length = response.headers.get("Content-Length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                raise HTTPException(413, "PACS response exceeds the configured import size limit.")
+            payload = response.read(max_bytes + 1)
+            if len(payload) > max_bytes:
+                raise HTTPException(413, "PACS response exceeds the configured import size limit.")
+            return payload, response.headers.get("Content-Type", "")
+    except HTTPException:
+        raise
+    except HTTPError as exc:
+        logger.warning("PACS DICOMweb request returned HTTP %s.", exc.code)
+        raise HTTPException(502, "PACS request failed. Check the PACS URL, authentication, and access policy.") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        logger.warning("PACS DICOMweb connection failed: %s", type(exc).__name__)
+        raise HTTPException(502, "Could not connect to the configured PACS endpoint. Check network access and TLS configuration.") from exc
+
+def pacs_json_query(hospital_id, path, params=None, limit=8 * 1024 * 1024):
+    payload, content_type = pacs_http_get(hospital_id, path, params, max_bytes=limit)
+    if "json" not in content_type.lower():
+        raise HTTPException(502, "PACS did not return DICOM JSON. Confirm that DICOMweb QIDO-RS is enabled.")
+    try:
+        result = json.loads(payload)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(502, "PACS returned an invalid DICOM JSON response.") from exc
+    if not isinstance(result, list):
+        raise HTTPException(502, "PACS returned an unexpected DICOM JSON response.")
+    return result
+
+def dicom_tag_value(record, tag):
+    entry = record.get(tag, {}) if isinstance(record, dict) else {}
+    values = entry.get("Value", []) if isinstance(entry, dict) else []
+    return values[0] if values else None
+
+def extract_wado_dicom(payload, content_type):
+    if content_type.lower().startswith("application/dicom"):
+        return payload
+    if not content_type.lower().startswith("multipart/related"):
+        raise HTTPException(502, "PACS WADO-RS response was not a DICOM object.")
+    message = BytesParser(policy=email_policy_default).parsebytes(
+        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii") + payload
+    )
+    for part in message.walk():
+        if not part.is_multipart():
+            dicom_bytes = part.get_payload(decode=True)
+            if dicom_bytes:
+                return dicom_bytes
+    raise HTTPException(502, "PACS WADO-RS response did not contain a DICOM instance.")
+
 def init_db():
     with connect() as c:
         c.executescript('''
+        CREATE TABLE IF NOT EXISTS hospitals (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, address TEXT NOT NULL DEFAULT '',
+          active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS users (
           id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
           password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'Clinical Radiologist',
           department TEXT DEFAULT 'Cardiovascular Imaging', institution TEXT DEFAULT 'Infosys Healthcare AI Lab',
           phone TEXT DEFAULT '', license_number TEXT DEFAULT '', preferences_json TEXT NOT NULL DEFAULT '{}',
+          hospital_id TEXT,
           created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS patients (
           patient_id TEXT PRIMARY KEY, age INTEGER, gender TEXT, medical_history TEXT DEFAULT '',
-          risk_factors_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL
+          risk_factors_json TEXT NOT NULL DEFAULT '[]', hospital_id TEXT, created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS scans (
           id TEXT PRIMARY KEY, patient_id TEXT NOT NULL REFERENCES patients(patient_id),
           modality TEXT NOT NULL, anatomical_region TEXT NOT NULL, scan_date TEXT,
           clinical_notes TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'Pending',
           model_version TEXT DEFAULT 'Infosys-ArteryNet-v2.4', file_info_json TEXT,
-          file_path TEXT, created_at TEXT NOT NULL, updated_at TEXT
+          file_path TEXT, hospital_id TEXT, created_at TEXT NOT NULL, updated_at TEXT
         );
         CREATE TABLE IF NOT EXISTS annotations (
           id TEXT PRIMARY KEY, scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
@@ -535,6 +675,7 @@ def init_db():
           id TEXT PRIMARY KEY, scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
           author_id TEXT NOT NULL REFERENCES users(id), candidate_id TEXT NOT NULL,
           decision TEXT NOT NULL CHECK(decision IN ('confirmed','rejected','uncertain')),
+          vessel_segment TEXT NOT NULL DEFAULT 'Unknown',
           comment TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
           UNIQUE(scan_id, author_id, candidate_id)
         );
@@ -562,7 +703,7 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS notifications (
           id TEXT PRIMARY KEY, type TEXT, title TEXT, message TEXT, case_id TEXT,
-          patient_id TEXT, read INTEGER DEFAULT 0, created_at TEXT NOT NULL
+          patient_id TEXT, hospital_id TEXT, read INTEGER DEFAULT 0, created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS appointments (
           id TEXT PRIMARY KEY,
@@ -590,9 +731,27 @@ def init_db():
           sent_at TEXT NOT NULL, read_at TEXT
         );
         CREATE TABLE IF NOT EXISTS audit_logs (
-          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, action TEXT NOT NULL,
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, hospital_id TEXT, action TEXT NOT NULL,
           entity_type TEXT, entity_id TEXT, created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS hospital_invites (
+          id TEXT PRIMARY KEY, hospital_id TEXT NOT NULL REFERENCES hospitals(id),
+          code_hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, created_by TEXT NOT NULL REFERENCES users(id),
+          created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_by TEXT, used_at TEXT, revoked_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+          id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          token_hash TEXT NOT NULL UNIQUE, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS pacs_study_archives (
+          scan_id TEXT PRIMARY KEY REFERENCES scans(id) ON DELETE CASCADE,
+          hospital_id TEXT NOT NULL REFERENCES hospitals(id),
+          study_instance_uid TEXT NOT NULL, file_path TEXT NOT NULL,
+          instance_count INTEGER NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pacs_archive_tenant_study
+          ON pacs_study_archives(hospital_id,study_instance_uid);
         CREATE TABLE IF NOT EXISTS feature_environments (
           id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL
         );
@@ -629,6 +788,10 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_appointments_patient_time ON appointments(patient_user_id, scheduled_at);
         CREATE INDEX IF NOT EXISTS idx_feature_evaluations_flag_time ON feature_flag_evaluations(flag_key, evaluated_at);
         ''')
+        c.execute(
+            "INSERT OR IGNORE INTO hospitals(id,name,address,active,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            ("HOSP-DEFAULT", "Artery Medical Demo Hospital", "", 1, now_iso(), now_iso()),
+        )
         for environment_id, name in (("development", "Development"), ("staging", "Staging"), ("production", "Production")):
             c.execute("INSERT OR IGNORE INTO feature_environments(id,name,created_at) VALUES(?,?,?)", (environment_id, name, now_iso()))
         # Additive migrations for existing local databases.
@@ -639,6 +802,19 @@ def init_db():
         }.items():
             if column not in report_columns:
                 c.execute(f"ALTER TABLE reports ADD COLUMN {column} {definition}")
+        review_columns = {row[1] for row in c.execute("PRAGMA table_info(review_annotations)").fetchall()}
+        if "vessel_segment" not in review_columns:
+            c.execute("ALTER TABLE review_annotations ADD COLUMN vessel_segment TEXT NOT NULL DEFAULT 'Unknown'")
+        for table in ("users", "patients", "scans", "notifications", "audit_logs"):
+            columns = {row[1] for row in c.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "hospital_id" not in columns:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN hospital_id TEXT")
+        c.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_scans_hospital_created ON scans(hospital_id,created_at);
+        CREATE INDEX IF NOT EXISTS idx_users_hospital ON users(hospital_id);
+        CREATE INDEX IF NOT EXISTS idx_audit_hospital_created ON audit_logs(hospital_id,created_at);
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_active ON auth_sessions(user_id,revoked_at,expires_at);
+        """)
 
         # Production enterprise user accounts
         clinicians = [
@@ -668,12 +844,28 @@ def init_db():
         # Seed clinical cases from our large dataset if scans table is empty
         if not c.execute("SELECT 1 FROM scans LIMIT 1").fetchone():
             seed_initial_cases(c)
+        default_hospital_id = "HOSP-DEFAULT"
+        c.execute("UPDATE users SET hospital_id=? WHERE hospital_id IS NULL OR hospital_id=''", (default_hospital_id,))
+        c.execute("UPDATE patients SET hospital_id=? WHERE hospital_id IS NULL OR hospital_id=''", (default_hospital_id,))
+        c.execute(
+            """UPDATE scans SET hospital_id=COALESCE(
+                   (SELECT p.hospital_id FROM patients p WHERE p.patient_id=scans.patient_id), ?)
+               WHERE hospital_id IS NULL OR hospital_id=''""",
+            (default_hospital_id,),
+        )
+        c.execute(
+            """UPDATE notifications SET hospital_id=COALESCE(
+                   (SELECT s.hospital_id FROM scans s WHERE s.id=notifications.case_id), ?)
+               WHERE hospital_id IS NULL OR hospital_id=''""",
+            (default_hospital_id,),
+        )
+        c.execute("UPDATE audit_logs SET hospital_id=? WHERE hospital_id IS NULL OR hospital_id=''", (default_hospital_id,))
         refresh_legacy_analysis_results(c)
         if not c.execute("SELECT 1 FROM notifications LIMIT 1").fetchone():
             first_case = c.execute("SELECT id,patient_id FROM scans ORDER BY created_at LIMIT 1").fetchone()
             c.execute(
-                "INSERT INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,?,?,0,?)",
-                ("NOTIF-SYSTEM-READY", "system_ready", "Infosys Artery AI is ready", "The local case registry and analysis service are available. Review case status, reports, and model results in the workspace.", first_case["id"] if first_case else None, first_case["patient_id"] if first_case else None, now_iso())
+                "INSERT INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,?,?,?,0,?)",
+                ("NOTIF-SYSTEM-READY", "system_ready", "Infosys Artery AI is ready", "The local case registry and analysis service are available. Review case status, reports, and model results in the workspace.", first_case["id"] if first_case else None, first_case["patient_id"] if first_case else None, default_hospital_id, now_iso())
             )
 
 def seed_initial_cases(c):
@@ -789,7 +981,19 @@ def make_token(user_id: str):
     payload = f"{user_id}:{expires}"
     sig = hmac.new(SECRET, payload.encode(), hashlib.sha256).hexdigest()
     import base64
-    return base64.urlsafe_b64encode(f"{payload}:{sig}".encode()).decode().rstrip("=")
+    token = base64.urlsafe_b64encode(f"{payload}:{sig}".encode()).decode().rstrip("=")
+    with connect() as c:
+        c.execute(
+            "INSERT INTO auth_sessions(id,user_id,token_hash,issued_at,expires_at) VALUES(?,?,?,?,?)",
+            (
+                "SES-" + secrets.token_hex(8).upper(),
+                user_id,
+                hashlib.sha256(token.encode()).hexdigest(),
+                now_iso(),
+                datetime.fromtimestamp(expires, timezone.utc).isoformat(),
+            ),
+        )
+    return token
 
 def token_user(token: str):
     import base64
@@ -800,7 +1004,14 @@ def token_user(token: str):
         expected = hmac.new(SECRET, payload.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected) or int(exp) < int(datetime.now(timezone.utc).timestamp()):
             return None
-        return user_id
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with connect() as c:
+            session = c.execute(
+                """SELECT 1 FROM auth_sessions
+                   WHERE user_id=? AND token_hash=? AND revoked_at IS NULL AND expires_at>?""",
+                (user_id, token_hash, now_iso()),
+            ).fetchone()
+        return user_id if session else None
     except Exception:
         return None
 
@@ -811,16 +1022,24 @@ def current_user(authorization: Optional[str] = Header(None)):
     if not user_id:
         raise HTTPException(401, "Invalid or expired authorization token")
     with connect() as c:
-        row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        row = c.execute(
+            """SELECT u.*,h.name AS hospital_name FROM users u
+               LEFT JOIN hospitals h ON h.id=u.hospital_id WHERE u.id=?""",
+            (user_id,),
+        ).fetchone()
     if not row:
         raise HTTPException(401, "User not found")
-    return rowdict(row)
+    result = rowdict(row)
+    result["_session_hash"] = hashlib.sha256(authorization.split(" ", 1)[1].strip().encode()).hexdigest()
+    return result
 
 def user_public(row):
     return {
         "id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"],
         "department": row["department"], "institution": row["institution"], "phone": row["phone"],
-        "licenseNumber": row["license_number"], "preferences": json_load(row["preferences_json"], {})
+        "licenseNumber": row["license_number"], "preferences": json_load(row["preferences_json"], {}),
+        "hospitalId": row["hospital_id"],
+        "hospitalName": row["hospital_name"] if "hospital_name" in row.keys() else None,
     }
 
 def case_public(row):
@@ -833,7 +1052,13 @@ def case_public(row):
     }
 
 class LoginBody(BaseModel): email: str; password: str
-class RegisterBody(BaseModel): fullName: str; email: str; password: str; role: str = "Patient"; phone: str = ""
+class RegisterBody(BaseModel):
+    fullName: str
+    email: str
+    password: str
+    role: str = "Patient"
+    phone: str = ""
+    hospitalInviteCode: str = Field(default="", max_length=100)
 class CaseBody(BaseModel):
     patientId: str; age: Optional[int] = None; gender: Optional[str] = "Not Specified"
     medicalHistory: Optional[str] = ""; riskFactors: list[str] = Field(default_factory=list)
@@ -851,6 +1076,7 @@ class ReportApprovalBody(BaseModel): patientEmail: str = Field(min_length=3, max
 class ReviewAnnotationBody(BaseModel):
     candidateId: str = Field(min_length=1, max_length=100)
     decision: Literal["confirmed", "rejected", "uncertain"]
+    vesselSegment: Literal["LAD", "LCX", "RCA", "Other", "Unknown"] = "Unknown"
     comment: str = Field(default="", max_length=2000)
 class AppointmentStatusBody(BaseModel): status: str
 class PharmacyRecord(BaseModel):
@@ -867,6 +1093,17 @@ class HospitalRecord(BaseModel):
     lat: float = Field(ge=-90, le=90)
     lon: float = Field(ge=-180, le=180)
 class HospitalBatchBody(BaseModel): hospitals: list[HospitalRecord] = Field(max_length=100)
+class EnterpriseHospitalBody(BaseModel):
+    name: str = Field(min_length=2, max_length=160)
+    address: str = Field(default="", max_length=400)
+class HospitalInviteBody(BaseModel):
+    role: Literal["Patient", "Doctor", "Radiologist / Clinician", "Medical Researcher", "Data Scientist / ML Engineer"]
+    expiresInDays: int = Field(default=7, ge=1, le=30)
+class PacsStudySearchBody(BaseModel):
+    patientId: str = Field(default="", max_length=80)
+    limit: int = Field(default=50, ge=1, le=100)
+class PacsImportBody(BaseModel):
+    studyInstanceUID: str = Field(min_length=1, max_length=64, pattern=r"^\d+(?:\.\d+)*$")
 class MessageBody(BaseModel): recipientId: str = Field(min_length=1, max_length=80); message: str = Field(min_length=1, max_length=2000)
 class FeatureEnvironmentBody(BaseModel):
     name: str = Field(min_length=2, max_length=40, pattern=r"^[A-Za-z][A-Za-z0-9 _-]*$")
@@ -936,29 +1173,59 @@ def root():
 @app.post("/api/auth/login")
 def login(body: LoginBody):
     with connect() as c:
-        row = c.execute("SELECT * FROM users WHERE lower(email)=lower(?)", (body.email.strip(),)).fetchone()
+        row = c.execute(
+            """SELECT u.*,h.name AS hospital_name FROM users u
+               LEFT JOIN hospitals h ON h.id=u.hospital_id WHERE lower(u.email)=lower(?)""",
+            (body.email.strip(),),
+        ).fetchone()
     if not row or not verify_password(body.password, row["password_hash"]):
         raise HTTPException(401, "Invalid email or password")
-    return {"success": True, "token": make_token(row["id"]), "user": user_public(row)}
+    token = make_token(row["id"])
+    with connect() as c:
+        log_audit(c, rowdict(row), "login", "session", None)
+    return {"success": True, "token": token, "user": user_public(row)}
 
 @app.post("/api/auth/register")
 def register(body: RegisterBody):
-    if len(body.password) < 6:
-        raise HTTPException(400, "Password must be at least 6 characters")
-    allowed_roles = {"Patient", "Radiologist / Clinician", "Medical Researcher", "Data Scientist / ML Engineer"}
-    if body.role not in allowed_roles:
-        raise HTTPException(400, "Choose Patient or an approved clinical workspace role.")
+    if len(body.password) < 10:
+        raise HTTPException(400, "Password must be at least 10 characters.")
+    invite_code = body.hospitalInviteCode.strip()
     uid = "INF-USR-" + secrets.token_hex(3).upper()
     try:
         with connect() as c:
+            if invite_code:
+                invite = c.execute(
+                    """SELECT i.id,i.hospital_id,i.role,h.name AS hospital_name
+                       FROM hospital_invites i JOIN hospitals h ON h.id=i.hospital_id
+                       WHERE i.code_hash=? AND i.used_at IS NULL AND i.revoked_at IS NULL
+                         AND i.expires_at>? AND h.active=1""",
+                    (hashlib.sha256(invite_code.encode()).hexdigest(), now_iso()),
+                ).fetchone()
+                if not invite:
+                    raise HTTPException(400, "Hospital invitation is invalid, expired, or already used.")
+                assigned_hospital_id, assigned_role = invite["hospital_id"], invite["role"]
+            else:
+                if body.role != "Patient":
+                    raise HTTPException(403, "Clinician and researcher accounts require a hospital invitation.")
+                assigned_hospital_id, assigned_role = "HOSP-DEFAULT", "Patient"
             c.execute(
-                "INSERT INTO users(id,name,email,password_hash,role,department,institution,phone,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (uid, body.fullName.strip(), body.email.strip().lower(), password_hash(body.password), body.role, "Cardiovascular AI & Imaging", "Infosys Healthcare AI Lab", body.phone.strip(), now_iso())
+                """INSERT INTO users(id,name,email,password_hash,role,department,institution,phone,hospital_id,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (uid, body.fullName.strip(), body.email.strip().lower(), password_hash(body.password), assigned_role,
+                 "Cardiovascular AI & Imaging", "Infosys Healthcare AI Lab", body.phone.strip(), assigned_hospital_id, now_iso())
             )
-            row = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if invite_code:
+                c.execute("UPDATE hospital_invites SET used_by=?,used_at=? WHERE id=? AND used_at IS NULL AND revoked_at IS NULL", (uid, now_iso(), invite["id"]))
+                if c.execute("SELECT changes()").fetchone()[0] != 1:
+                    raise HTTPException(409, "This hospital invitation has already been used.")
     except sqlite3.IntegrityError:
         raise HTTPException(409, "An account with this email already exists")
-    return {"success": True, "message": "Registration complete. Sign in with your new account to continue."}
+    return {
+        "success": True,
+        "message": "Registration complete. Sign in with your new account to continue.",
+        "role": assigned_role,
+        "hospitalName": invite["hospital_name"] if invite_code else "Artery Medical Demo Hospital",
+    }
 
 @app.get("/api/auth/me")
 def me(user=Depends(current_user)):
@@ -966,12 +1233,500 @@ def me(user=Depends(current_user)):
 
 @app.post("/api/auth/logout")
 def logout(user=Depends(current_user)):
+    with connect() as c:
+        c.execute(
+            "UPDATE auth_sessions SET revoked_at=? WHERE user_id=? AND token_hash=? AND revoked_at IS NULL",
+            (now_iso(), user["id"], user["_session_hash"]),
+        )
+        log_audit(c, user, "logout", "session", None)
     return {"success": True}
 
 def clinical_user(user=Depends(current_user)):
     if str(user["role"]).lower() == "patient":
         raise HTTPException(403, "This clinical workspace is available to clinician accounts.")
     return user
+
+@app.get("/api/enterprise/access")
+def enterprise_access(user=Depends(current_user)):
+    with connect() as c:
+        hospital = c.execute("SELECT id,name FROM hospitals WHERE id=?", (user.get("hospital_id"),)).fetchone()
+    return {
+        "canManageHospitals": enterprise_admin_access(user),
+        "hospitalId": user.get("hospital_id"),
+        "hospitalName": hospital["name"] if hospital else None,
+    }
+
+@app.get("/api/enterprise/hospitals")
+def enterprise_hospitals(user=Depends(current_user)):
+    require_enterprise_admin(user)
+    with connect() as c:
+        rows = c.execute(
+            """SELECT h.id,h.name,h.address,h.active,h.created_at,h.updated_at,
+                      (SELECT COUNT(*) FROM users u WHERE u.hospital_id=h.id) AS user_count,
+                      (SELECT COUNT(*) FROM patients p WHERE p.hospital_id=h.id) AS patient_count,
+                      (SELECT COUNT(*) FROM scans s WHERE s.hospital_id=h.id) AS case_count
+               FROM hospitals h ORDER BY h.name"""
+        ).fetchall()
+    return [{
+        "id": row["id"], "name": row["name"], "address": row["address"],
+        "active": bool(row["active"]), "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"], "users": row["user_count"],
+        "patients": row["patient_count"], "cases": row["case_count"],
+    } for row in rows]
+
+@app.post("/api/enterprise/hospitals", status_code=201)
+def create_enterprise_hospital(body: EnterpriseHospitalBody, user=Depends(current_user)):
+    require_enterprise_admin(user)
+    hospital_id = "HOSP-" + secrets.token_hex(6).upper()
+    now = now_iso()
+    try:
+        with connect() as c:
+            c.execute(
+                "INSERT INTO hospitals(id,name,address,active,created_at,updated_at) VALUES(?,?,?,1,?,?)",
+                (hospital_id, body.name.strip(), body.address.strip(), now, now),
+            )
+            log_audit(c, user, "create_hospital", "hospital", hospital_id, now)
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "A hospital with that name already exists.") from exc
+    return {"id": hospital_id, "name": body.name.strip(), "address": body.address.strip(), "createdAt": now}
+
+@app.get("/api/enterprise/hospitals/{hospital_id}/members")
+def list_hospital_members(hospital_id: str, user=Depends(current_user)):
+    require_enterprise_admin(user)
+    with connect() as c:
+        if not c.execute("SELECT 1 FROM hospitals WHERE id=?", (hospital_id,)).fetchone():
+            raise HTTPException(404, "Hospital not found.")
+        rows = c.execute(
+            """SELECT id,name,email,role,department,created_at
+               FROM users WHERE hospital_id=? ORDER BY name LIMIT 500""",
+            (hospital_id,),
+        ).fetchall()
+    return [{
+        "id": row["id"], "name": row["name"], "email": row["email"],
+        "role": row["role"], "department": row["department"], "createdAt": row["created_at"],
+    } for row in rows]
+
+@app.get("/api/enterprise/hospitals/{hospital_id}/invites")
+def list_hospital_invites(hospital_id: str, user=Depends(current_user)):
+    require_enterprise_admin(user)
+    with connect() as c:
+        hospital = c.execute("SELECT id FROM hospitals WHERE id=?", (hospital_id,)).fetchone()
+        if not hospital:
+            raise HTTPException(404, "Hospital not found.")
+        rows = c.execute(
+            """SELECT id,role,created_at,expires_at,used_at,revoked_at
+               FROM hospital_invites WHERE hospital_id=? ORDER BY created_at DESC LIMIT 100""",
+            (hospital_id,),
+        ).fetchall()
+    return [{
+        "id": row["id"], "role": row["role"], "createdAt": row["created_at"],
+        "expiresAt": row["expires_at"], "usedAt": row["used_at"],
+        "revoked": bool(row["revoked_at"]),
+    } for row in rows]
+
+@app.post("/api/enterprise/hospitals/{hospital_id}/invites", status_code=201)
+def create_hospital_invite(hospital_id: str, body: HospitalInviteBody, user=Depends(current_user)):
+    require_enterprise_admin(user)
+    invite_id = "INV-" + secrets.token_hex(6).upper()
+    invite_code = secrets.token_urlsafe(32)
+    created = datetime.now(timezone.utc)
+    expires = created + timedelta(days=body.expiresInDays)
+    with connect() as c:
+        if not c.execute("SELECT 1 FROM hospitals WHERE id=? AND active=1", (hospital_id,)).fetchone():
+            raise HTTPException(404, "Active hospital not found.")
+        c.execute(
+            """INSERT INTO hospital_invites(id,hospital_id,code_hash,role,created_by,created_at,expires_at)
+               VALUES(?,?,?,?,?,?,?)""",
+            (invite_id, hospital_id, hashlib.sha256(invite_code.encode()).hexdigest(),
+             body.role, user["id"], created.isoformat(), expires.isoformat()),
+        )
+        log_audit(c, user, "create_hospital_invite", "hospital", hospital_id, created.isoformat())
+    return {
+        "id": invite_id, "hospitalId": hospital_id, "role": body.role,
+        "inviteCode": invite_code, "expiresAt": expires.isoformat(),
+        "warning": "Copy this one-time code and share it through your approved secure channel. It cannot be retrieved again.",
+    }
+
+@app.post("/api/enterprise/hospital-invites/{invite_id}/revoke")
+def revoke_hospital_invite(invite_id: str, user=Depends(current_user)):
+    require_enterprise_admin(user)
+    with connect() as c:
+        invite = c.execute("SELECT hospital_id,used_at,revoked_at FROM hospital_invites WHERE id=?", (invite_id,)).fetchone()
+        if not invite:
+            raise HTTPException(404, "Invitation not found.")
+        if invite["used_at"]:
+            raise HTTPException(409, "A used invitation cannot be revoked.")
+        if invite["revoked_at"]:
+            return {"success": True, "revoked": True}
+        now = now_iso()
+        c.execute("UPDATE hospital_invites SET revoked_at=? WHERE id=?", (now, invite_id))
+        log_audit(c, user, "revoke_hospital_invite", "hospital", invite["hospital_id"], now)
+    return {"success": True, "revoked": True}
+
+@app.get("/api/security/status")
+def security_status(user=Depends(current_user)):
+    with connect() as c:
+        session_count = c.execute(
+            "SELECT COUNT(*) FROM auth_sessions WHERE user_id=? AND revoked_at IS NULL AND expires_at>?",
+            (user["id"], now_iso()),
+        ).fetchone()[0]
+    return {
+        "hospitalId": user.get("hospital_id"),
+        "role": user.get("role"),
+        "passwordHash": "PBKDF2-HMAC-SHA256",
+        "tokenLifetimeHours": 24,
+        "activeSessions": session_count,
+        "auditTrail": "enabled",
+        "secretKeyConfigured": bool(os.getenv("ARTERY_SECRET_KEY")),
+        "databaseEncryptionAtRest": "host_volume_required",
+        "https": "configure_tls_reverse_proxy_for_remote_access",
+        "productionCertification": False,
+    }
+
+@app.get("/api/security/sessions")
+def security_sessions(user=Depends(current_user)):
+    with connect() as c:
+        rows = c.execute(
+            """SELECT id,issued_at,expires_at,revoked_at,token_hash FROM auth_sessions
+               WHERE user_id=? ORDER BY issued_at DESC LIMIT 50""",
+            (user["id"],),
+        ).fetchall()
+    return [{
+        "id": row["id"], "issuedAt": row["issued_at"], "expiresAt": row["expires_at"],
+        "active": row["revoked_at"] is None and row["expires_at"] > now_iso(),
+        "current": row["token_hash"] == user["_session_hash"],
+    } for row in rows]
+
+@app.delete("/api/security/sessions/{session_id}")
+def revoke_security_session(session_id: str, user=Depends(current_user)):
+    with connect() as c:
+        session = c.execute(
+            "SELECT id,token_hash,revoked_at FROM auth_sessions WHERE id=? AND user_id=?",
+            (session_id, user["id"]),
+        ).fetchone()
+        if not session:
+            raise HTTPException(404, "Session not found.")
+        if session["token_hash"] == user["_session_hash"]:
+            raise HTTPException(409, "Use Sign out to end the current session.")
+        if not session["revoked_at"]:
+            c.execute("UPDATE auth_sessions SET revoked_at=? WHERE id=?", (now_iso(), session_id))
+            log_audit(c, user, "revoke_session", "session", session_id)
+    return {"success": True}
+
+@app.post("/api/security/sessions/revoke-others")
+def revoke_other_security_sessions(user=Depends(current_user)):
+    now = now_iso()
+    with connect() as c:
+        c.execute(
+            """UPDATE auth_sessions SET revoked_at=?
+               WHERE user_id=? AND token_hash<>? AND revoked_at IS NULL""",
+            (now, user["id"], user["_session_hash"]),
+        )
+        revoked = c.execute("SELECT changes()").fetchone()[0]
+        log_audit(c, user, "revoke_other_sessions", "session", None, now)
+    return {"success": True, "revoked": revoked}
+
+@app.get("/api/security/audit")
+def security_audit(limit: int = Query(100, ge=1, le=500), user=Depends(clinical_user)):
+    hospital_id = hospital_id_for(user)
+    with connect() as c:
+        rows = c.execute(
+            """SELECT a.id,a.user_id,a.action,a.entity_type,a.entity_id,a.created_at,u.name AS actor_name
+               FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id
+               WHERE a.hospital_id=? ORDER BY a.created_at DESC,a.id DESC LIMIT ?""",
+            (hospital_id, limit),
+        ).fetchall()
+    return [{
+        "id": row["id"], "userId": row["user_id"], "actor": row["actor_name"] or "Unknown user",
+        "action": row["action"], "entityType": row["entity_type"],
+        "entityId": row["entity_id"], "timestamp": row["created_at"],
+    } for row in rows]
+
+@app.get("/api/pacs/status")
+def pacs_status(user=Depends(clinical_user)):
+    hospital_id = hospital_id_for(user)
+    prefix = "ARTERY_PACS_" + re.sub(r"[^A-Za-z0-9]", "_", hospital_id).upper()
+    try:
+        config = pacs_configuration(hospital_id)
+        parts = urlsplit(config["base_url"])
+        return {
+            "configured": True,
+            "hospitalId": hospital_id,
+            "endpoint": f"{parts.scheme}://{parts.netloc}{parts.path}",
+            "authentication": config["auth_type"],
+            "tls": parts.scheme == "https",
+            "protocol": "DICOMweb QIDO-RS/WADO-RS",
+            "message": "PACS settings are present. Use Search studies to test PACS connectivity.",
+        }
+    except HTTPException as exc:
+        return {
+            "configured": False,
+            "hospitalId": hospital_id,
+            "requiredEnvironmentPrefix": prefix,
+            "protocol": "DICOMweb QIDO-RS/WADO-RS",
+            "message": exc.detail,
+        }
+
+@app.post("/api/pacs/studies")
+def search_pacs_studies(body: PacsStudySearchBody, user=Depends(clinical_user)):
+    hospital_id = hospital_id_for(user)
+    params = [
+        ("limit", str(body.limit)),
+        ("includefield", "00080020"),
+        ("includefield", "00080061"),
+        ("includefield", "00081030"),
+        ("includefield", "00100010"),
+        ("includefield", "00100020"),
+        ("includefield", "0020000D"),
+        ("includefield", "00201206"),
+        ("includefield", "00201208"),
+    ]
+    patient_id_filter = body.patientId.strip()
+    if patient_id_filter:
+        params.append(("PatientID", patient_id_filter))
+    records = pacs_json_query(hospital_id, "studies", params)
+    studies = []
+    for record in records:
+        patient_name = dicom_tag_value(record, "00100010")
+        if isinstance(patient_name, dict):
+            patient_name = patient_name.get("Alphabetic", "")
+        modalities = dicom_tag_value(record, "00080061") or []
+        if isinstance(modalities, str):
+            modalities = [modalities]
+        studies.append({
+            "studyInstanceUID": dicom_tag_value(record, "0020000D"),
+            "patientId": dicom_tag_value(record, "00100020"),
+            "patientName": patient_name or "",
+            "studyDate": dicom_tag_value(record, "00080020"),
+            "studyDescription": dicom_tag_value(record, "00081030") or "",
+            "modalities": modalities,
+            "seriesCount": dicom_tag_value(record, "00201206"),
+            "instanceCount": dicom_tag_value(record, "00201208"),
+        })
+    with connect() as c:
+        log_audit(c, user, "pacs_search_studies", "pacs", str(len(studies)))
+    return {"studies": studies, "total": len(studies), "hospitalId": hospital_id}
+
+@app.post("/api/pacs/import", status_code=201)
+def import_pacs_study(body: PacsImportBody, user=Depends(clinical_user)):
+    hospital_id = hospital_id_for(user)
+    study_uid = body.studyInstanceUID
+    with connect() as c:
+        existing = c.execute(
+            "SELECT scan_id FROM pacs_study_archives WHERE hospital_id=? AND study_instance_uid=?",
+            (hospital_id, study_uid),
+        ).fetchone()
+    if existing:
+        raise HTTPException(409, f"This PACS study has already been imported as case {existing['scan_id']}.")
+    try:
+        import pydicom
+    except ImportError as exc:
+        raise HTTPException(503, "DICOM import requires pydicom. Install backend requirements before using PACS import.") from exc
+
+    encoded_study_uid = quote(study_uid, safe="")
+    study_records = pacs_json_query(
+        hospital_id,
+        "studies",
+        [("StudyInstanceUID", study_uid), ("limit", "1"), ("includefield", "all")],
+    )
+    if not study_records:
+        raise HTTPException(404, "The selected study was not found on the configured PACS.")
+    study_record = study_records[0]
+    if str(dicom_tag_value(study_record, "0020000D") or study_uid) != study_uid:
+        raise HTTPException(502, "PACS returned metadata for a different study.")
+    series_records = pacs_json_query(
+        hospital_id,
+        f"studies/{encoded_study_uid}/series",
+        [("limit", "101"), ("includefield", "0020000E")],
+    )
+    if not series_records:
+        raise HTTPException(404, "The selected PACS study does not contain any retrievable series.")
+    if len(series_records) > 100:
+        raise HTTPException(413, "This study has more than 100 series and cannot be safely imported by this local workflow.")
+
+    instances = []
+    for series_record in series_records:
+        series_uid = dicom_tag_value(series_record, "0020000E")
+        if not series_uid or not re.fullmatch(r"\d+(?:\.\d+)*", str(series_uid)):
+            raise HTTPException(502, "PACS returned an invalid DICOM series identifier.")
+        series_path = f"studies/{encoded_study_uid}/series/{quote(str(series_uid), safe='')}/instances"
+        instance_records = pacs_json_query(
+            hospital_id,
+            series_path,
+            [("limit", "501"), ("includefield", "00080018")],
+        )
+        if len(instance_records) > 500:
+            raise HTTPException(413, "This series has more than 500 instances. Import smaller studies or configure a dedicated DICOM archive workflow.")
+        for instance_record in instance_records:
+            instance_uid = dicom_tag_value(instance_record, "00080018")
+            if not instance_uid or not re.fullmatch(r"\d+(?:\.\d+)*", str(instance_uid)):
+                raise HTTPException(502, "PACS returned an invalid DICOM instance identifier.")
+            instances.append((str(series_uid), str(instance_uid)))
+            if len(instances) > 500:
+                raise HTTPException(413, "This study has more than 500 instances. Import smaller studies or configure a dedicated DICOM archive workflow.")
+    if not instances:
+        raise HTTPException(404, "No DICOM instances were found in the selected PACS study.")
+
+    case_id = "PACS-" + secrets.token_hex(6).upper()
+    case_dir = UPLOAD_DIR / case_id
+    case_dir.mkdir(parents=True, exist_ok=False)
+    archive_path = case_dir / "pacs-study.zip"
+    primary_path = case_dir / "pacs-primary.dcm"
+    archive_temp = case_dir / ".pacs-study.zip.part"
+    primary_temp = case_dir / ".pacs-primary.dcm.part"
+    committed = False
+    total_bytes = 0
+    first_dataset = None
+    saved_instances = 0
+    try:
+        with zipfile.ZipFile(archive_temp, "w", compression=zipfile.ZIP_STORED) as archive:
+            for index, (series_uid, instance_uid) in enumerate(instances, start=1):
+                instance_path = (
+                    f"studies/{encoded_study_uid}/series/{quote(series_uid, safe='')}"
+                    f"/instances/{quote(instance_uid, safe='')}"
+                )
+                response, content_type = pacs_http_get(
+                    hospital_id,
+                    instance_path,
+                    accept='multipart/related; type="application/dicom"; transfer-syntax=*',
+                    max_bytes=MAX_UPLOAD_BYTES,
+                )
+                dicom_bytes = extract_wado_dicom(response, content_type)
+                total_bytes += len(dicom_bytes)
+                if total_bytes > 1024 * 1024 * 1024:
+                    raise HTTPException(413, "PACS study exceeds the 1 GB local import limit.")
+                try:
+                    dataset = pydicom.dcmread(io.BytesIO(dicom_bytes), stop_before_pixels=True)
+                except Exception as exc:
+                    raise HTTPException(422, "PACS returned an unreadable DICOM instance.") from exc
+                returned_study_uid = str(getattr(dataset, "StudyInstanceUID", ""))
+                returned_instance_uid = str(getattr(dataset, "SOPInstanceUID", ""))
+                if returned_study_uid and returned_study_uid != study_uid:
+                    raise HTTPException(502, "PACS returned a DICOM instance for a different study.")
+                if returned_instance_uid and returned_instance_uid != instance_uid:
+                    raise HTTPException(502, "PACS returned a DICOM instance with an unexpected identifier.")
+                archive.writestr(f"series-{index:04d}-{series_uid}/instance-{index:04d}-{instance_uid}.dcm", dicom_bytes)
+                if first_dataset is None:
+                    first_dataset = dataset
+                    primary_temp.write_bytes(dicom_bytes)
+                saved_instances += 1
+        if not first_dataset or not primary_temp.is_file():
+            raise HTTPException(502, "PACS did not return a usable DICOM instance.")
+        patient_id_raw = str(getattr(first_dataset, "PatientID", "")).strip()
+        patient_key = patient_id_raw or study_uid
+        patient_id = "PACS-" + hashlib.sha256(f"{hospital_id}:{patient_key}".encode()).hexdigest()[:16].upper()
+        age_raw = str(getattr(first_dataset, "PatientAge", ""))
+        age_match = re.fullmatch(r"(\d{1,3})Y", age_raw.upper())
+        patient_age = int(age_match.group(1)) if age_match else None
+        sex = str(getattr(first_dataset, "PatientSex", "")).upper()
+        patient_gender = {"M": "Male", "F": "Female"}.get(sex, "Not Specified")
+        study_date_raw = str(dicom_tag_value(study_record, "00080020") or "")
+        study_date = f"{study_date_raw[:4]}-{study_date_raw[4:6]}-{study_date_raw[6:8]}" if re.fullmatch(r"\d{8}", study_date_raw) else datetime.now().date().isoformat()
+        study_description = str(dicom_tag_value(study_record, "00081030") or "PACS DICOM study")[:200]
+        dicom_metadata = {
+            "rows": int(first_dataset.Rows) if getattr(first_dataset, "Rows", None) else None,
+            "columns": int(first_dataset.Columns) if getattr(first_dataset, "Columns", None) else None,
+            "frames": int(getattr(first_dataset, "NumberOfFrames", 1)),
+            "samplesPerPixel": int(getattr(first_dataset, "SamplesPerPixel", 1)),
+            "photometricInterpretation": str(getattr(first_dataset, "PhotometricInterpretation", "Unknown")),
+        }
+        quality_check = image_quality_result(primary_temp)
+        file_info = {
+            "fileName": f"pacs_{study_uid}.dcm",
+            "fileSize": f"{total_bytes / (1024 * 1024):.2f} MB",
+            "fileType": "DICOM PACS study",
+            "mediaKind": "dicom",
+            "storedFileName": primary_path.name,
+            "uploadedAt": now_iso(),
+            "uploadStatus": "Completed",
+            "preprocessingStatus": "PACS study preserved; primary instance is available for analysis.",
+            "dicomMetadata": dicom_metadata,
+            "qualityCheck": quality_check,
+            "pacsStudy": {
+                "studyInstanceUID": study_uid,
+                "studyDescription": study_description,
+                "studyDate": study_date,
+                "instanceCount": saved_instances,
+                "archiveAvailable": True,
+            },
+        }
+        scan_status = "Ready for Analysis" if quality_check.get("passed") else "Image Quality Check Failed"
+        os.replace(archive_temp, archive_path)
+        os.replace(primary_temp, primary_path)
+        now = now_iso()
+        with connect() as c:
+            duplicate = c.execute(
+                "SELECT scan_id FROM pacs_study_archives WHERE hospital_id=? AND study_instance_uid=?",
+                (hospital_id, study_uid),
+            ).fetchone()
+            if duplicate:
+                raise HTTPException(409, f"This PACS study has already been imported as case {duplicate['scan_id']}.")
+            patient = c.execute("SELECT hospital_id FROM patients WHERE patient_id=?", (patient_id,)).fetchone()
+            if patient and patient["hospital_id"] != hospital_id:
+                raise HTTPException(409, "The generated patient reference conflicts with another hospital.")
+            if not patient:
+                c.execute(
+                    "INSERT INTO patients(patient_id,age,gender,medical_history,risk_factors_json,hospital_id,created_at) VALUES(?,?,?,'','[]',?,?)",
+                    (patient_id, patient_age, patient_gender, hospital_id, now),
+                )
+            c.execute(
+                """INSERT INTO scans(id,patient_id,modality,anatomical_region,scan_date,clinical_notes,status,
+                   model_version,file_info_json,file_path,hospital_id,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (case_id, patient_id, str(dicom_tag_value(study_record, "00080061") or "DICOM Angiography"),
+                 study_description, study_date, "Imported from the configured hospital PACS.",
+                 scan_status, "Infosys-ArteryNet-v2.4", json.dumps(file_info), str(primary_path),
+                 hospital_id, now, now),
+            )
+            c.execute(
+                """INSERT INTO pacs_study_archives(scan_id,hospital_id,study_instance_uid,file_path,instance_count,metadata_json,created_at)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (case_id, hospital_id, study_uid, str(archive_path), saved_instances,
+                 json.dumps(file_info["pacsStudy"]), now),
+            )
+            c.execute(
+                "INSERT INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,?,?,?,0,?)",
+                ("NOTIF-" + secrets.token_hex(4).upper(), "pacs_study_imported", "PACS study imported",
+                 f"A DICOM study with {saved_instances} instance(s) was imported and is ready for clinician review.",
+                 case_id, patient_id, hospital_id, now),
+            )
+            log_audit(c, user, "pacs_import_study", "scan", case_id, now)
+            row = c.execute(
+                """SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json
+                   FROM scans s JOIN patients p ON p.patient_id=s.patient_id
+                   WHERE s.id=? AND s.hospital_id=? AND p.hospital_id=?""",
+                (case_id, hospital_id, hospital_id),
+            ).fetchone()
+        committed = True
+        return {
+            "success": True, "case": case_public(row), "instanceCount": saved_instances,
+            "archiveAvailable": True,
+            "qualityCheck": quality_check,
+            "message": "The original DICOM instances and study metadata were archived. The first instance is available as the case preview for analysis.",
+        }
+    finally:
+        for temporary_path in (archive_temp, primary_temp):
+            if temporary_path.exists():
+                temporary_path.unlink()
+        if not committed:
+            for output_path in (archive_path, primary_path):
+                if output_path.exists():
+                    output_path.unlink()
+
+@app.get("/api/cases/{case_id}/pacs-archive")
+def download_pacs_archive(case_id: str, user=Depends(clinical_user)):
+    with connect() as c:
+        require_case_in_hospital(c, case_id, user)
+        archive = c.execute(
+            "SELECT file_path,instance_count FROM pacs_study_archives WHERE scan_id=? AND hospital_id=?",
+            (case_id, hospital_id_for(user)),
+        ).fetchone()
+    if not archive or not Path(archive["file_path"]).is_file():
+        raise HTTPException(404, "No imported PACS archive is available for this case.")
+    return FileResponse(
+        archive["file_path"], filename=f"pacs-study-{case_id}.zip",
+        media_type="application/zip", headers={"Cache-Control": "no-store"},
+    )
 
 def appointment_public(row):
     return {
@@ -992,7 +1747,7 @@ def get_doctors(user=Depends(current_user)):
         "DOCTOR-010": (12, 4.7),
     }
     with connect() as c:
-        rows = c.execute("SELECT id,name,email,phone,department,institution FROM users WHERE role='Doctor' ORDER BY name").fetchall()
+        rows = c.execute("SELECT id,name,email,phone,department,institution FROM users WHERE role='Doctor' AND hospital_id=? ORDER BY name", (hospital_id_for(user),)).fetchall()
     care_areas = {
         "Interventional Cardiology": "Heart and circulation concerns",
         "Ophthalmology": "Eye health, vision, and eye conditions",
@@ -1090,7 +1845,10 @@ def get_message_threads(user=Depends(current_user)):
     with connect() as c:
         rows = c.execute("""SELECT m.*,s.name sender_name,r.name recipient_name FROM messages m
                            JOIN users s ON s.id=m.sender_user_id JOIN users r ON r.id=m.recipient_user_id
-                           WHERE m.sender_user_id=? OR m.recipient_user_id=? ORDER BY m.sent_at DESC""", (uid, uid)).fetchall()
+                           WHERE (m.sender_user_id=? OR m.recipient_user_id=?)
+                             AND s.hospital_id=? AND r.hospital_id=?
+                           ORDER BY m.sent_at DESC""",
+                         (uid, uid, hospital_id_for(user), hospital_id_for(user))).fetchall()
     latest = {}
     for row in rows:
         partner_id = row["recipient_user_id"] if row["sender_user_id"] == uid else row["sender_user_id"]
@@ -1105,8 +1863,10 @@ def get_message_threads(user=Depends(current_user)):
 def get_message_thread(other_user_id: str, user=Depends(current_user)):
     uid = user["id"]
     with connect() as c:
-        other = c.execute("SELECT id,role FROM users WHERE id=?", (other_user_id,)).fetchone()
+        other = c.execute("SELECT id,role,hospital_id FROM users WHERE id=?", (other_user_id,)).fetchone()
         if not other:
+            raise HTTPException(404, "Message recipient was not found.")
+        if other["hospital_id"] != hospital_id_for(user):
             raise HTTPException(404, "Message recipient was not found.")
         roles = {str(user["role"]).lower(), str(other["role"]).lower()}
         if roles != {"patient", "doctor"}:
@@ -1118,8 +1878,10 @@ def get_message_thread(other_user_id: str, user=Depends(current_user)):
         c.execute("UPDATE messages SET read_at=? WHERE sender_user_id=? AND recipient_user_id=? AND read_at IS NULL", (now_iso(), other_user_id, uid))
         rows = c.execute("""SELECT m.*,s.name sender_name,r.name recipient_name FROM messages m
                            JOIN users s ON s.id=m.sender_user_id JOIN users r ON r.id=m.recipient_user_id
-                           WHERE (m.sender_user_id=? AND m.recipient_user_id=?) OR (m.sender_user_id=? AND m.recipient_user_id=?)
-                           ORDER BY m.sent_at ASC LIMIT 500""", (uid, other_user_id, other_user_id, uid)).fetchall()
+                           WHERE ((m.sender_user_id=? AND m.recipient_user_id=?) OR (m.sender_user_id=? AND m.recipient_user_id=?))
+                             AND s.hospital_id=? AND r.hospital_id=?
+                           ORDER BY m.sent_at ASC LIMIT 500""",
+                         (uid, other_user_id, other_user_id, uid, hospital_id_for(user), hospital_id_for(user))).fetchall()
     return [message_public(row) for row in rows]
 
 @app.post("/api/messages")
@@ -1129,8 +1891,10 @@ def send_message(body: MessageBody, user=Depends(current_user)):
     if not content:
         raise HTTPException(400, "Message cannot be empty.")
     with connect() as c:
-        recipient = c.execute("SELECT id,role FROM users WHERE id=?", (body.recipientId,)).fetchone()
+        recipient = c.execute("SELECT id,role,hospital_id FROM users WHERE id=?", (body.recipientId,)).fetchone()
         if not recipient:
+            raise HTTPException(404, "Message recipient was not found.")
+        if recipient["hospital_id"] != hospital_id_for(user):
             raise HTTPException(404, "Message recipient was not found.")
         sender_role, recipient_role = str(user["role"]).lower(), str(recipient["role"]).lower()
         if {sender_role, recipient_role} != {"patient", "doctor"}:
@@ -1154,11 +1918,11 @@ def get_appointments(user=Depends(current_user)):
     role = str(user["role"]).lower()
     with connect() as c:
         if role == "doctor":
-            rows = c.execute(query + " WHERE a.doctor_user_id=? ORDER BY a.scheduled_at", (user["id"],)).fetchall()
+            rows = c.execute(query + " WHERE a.doctor_user_id=? AND p.hospital_id=? AND d.hospital_id=? ORDER BY a.scheduled_at", (user["id"], hospital_id_for(user), hospital_id_for(user))).fetchall()
         elif role == "patient":
-            rows = c.execute(query + " WHERE a.patient_user_id=? ORDER BY a.scheduled_at", (user["id"],)).fetchall()
+            rows = c.execute(query + " WHERE a.patient_user_id=? AND p.hospital_id=? AND d.hospital_id=? ORDER BY a.scheduled_at", (user["id"], hospital_id_for(user), hospital_id_for(user))).fetchall()
         else:
-            rows = c.execute(query + " ORDER BY a.scheduled_at DESC").fetchall()
+            rows = c.execute(query + " WHERE p.hospital_id=? AND d.hospital_id=? ORDER BY a.scheduled_at DESC", (hospital_id_for(user), hospital_id_for(user))).fetchall()
     return [appointment_public(r) for r in rows]
 
 @app.post("/api/appointments")
@@ -1177,14 +1941,15 @@ def create_appointment(body: AppointmentBody, background_tasks: BackgroundTasks,
     appointment_id = "APT-" + secrets.token_hex(4).upper()
     timestamp, now = scheduled.isoformat(), now_iso()
     with connect() as c:
-        doctor = c.execute("SELECT id,name,email FROM users WHERE id=? AND role='Doctor'", (body.doctorId,)).fetchone()
+        doctor = c.execute("SELECT id,name,email FROM users WHERE id=? AND role='Doctor' AND hospital_id=?", (body.doctorId, hospital_id_for(user))).fetchone()
         if not doctor:
             raise HTTPException(404, "The selected doctor is not available.")
         busy = c.execute("SELECT 1 FROM appointments WHERE doctor_user_id=? AND scheduled_at=? AND status IN ('Pending','Confirmed')", (doctor["id"], timestamp)).fetchone()
         if busy:
             raise HTTPException(409, "That appointment time was just booked. Choose another time.")
         c.execute("INSERT INTO appointments(id,patient_user_id,doctor_user_id,scheduled_at,reason,status,created_at,updated_at) VALUES(?,?,?,?,?,'Pending',?,?)", (appointment_id, user["id"], doctor["id"], timestamp, body.reason.strip(), now, now))
-        c.execute("INSERT INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,NULL,?,0,?)", ("NOTIF-" + secrets.token_hex(4).upper(), "appointment_request", "New appointment request", f"{user['name']} requested an appointment for {timestamp}.", user["id"], now))
+        c.execute("INSERT INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,NULL,?,?,0,?)", ("NOTIF-" + secrets.token_hex(4).upper(), "appointment_request", "New appointment request", f"{user['name']} requested an appointment for {timestamp}.", user["id"], hospital_id_for(user), now))
+        log_audit(c, user, "request_appointment", "appointment", appointment_id, now)
     notice = f"Appointment request {appointment_id} for {timestamp} is pending doctor confirmation. Sign in to the Artery Medical portal for details."
     background_tasks.add_task(send_alert_email, doctor["email"], "New appointment request", f"A patient submitted appointment request {appointment_id}. Requested time: {timestamp}. Sign in to the portal to review.")
     background_tasks.add_task(send_alert_email, user["email"], "Appointment request received", notice)
@@ -1196,7 +1961,12 @@ def update_appointment(appointment_id: str, body: AppointmentStatusBody, backgro
     if requested not in {"Confirmed", "Cancelled", "Completed"}:
         raise HTTPException(400, "Choose Confirmed, Cancelled, or Completed.")
     with connect() as c:
-        appointment = c.execute("SELECT * FROM appointments WHERE id=?", (appointment_id,)).fetchone()
+        appointment = c.execute(
+            """SELECT a.* FROM appointments a
+               JOIN users p ON p.id=a.patient_user_id JOIN users d ON d.id=a.doctor_user_id
+               WHERE a.id=? AND p.hospital_id=? AND d.hospital_id=?""",
+            (appointment_id, hospital_id_for(user), hospital_id_for(user)),
+        ).fetchone()
         if not appointment:
             raise HTTPException(404, "Appointment not found.")
         role = str(user["role"]).lower()
@@ -1211,15 +1981,16 @@ def update_appointment(appointment_id: str, body: AppointmentStatusBody, backgro
         c.execute("UPDATE appointments SET status=?,updated_at=? WHERE id=?", (requested, now, appointment_id))
         recipient = appointment["patient_user_id"] if is_doctor else appointment["doctor_user_id"]
         recipient_email = c.execute("SELECT email FROM users WHERE id=?", (recipient,)).fetchone()["email"]
-        c.execute("INSERT INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,NULL,?,0,?)", ("NOTIF-" + secrets.token_hex(4).upper(), "appointment_update", f"Appointment {requested.lower()}", f"Appointment {appointment_id} is now {requested.lower()}.", recipient, now))
+        c.execute("INSERT INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,NULL,?,?,0,?)", ("NOTIF-" + secrets.token_hex(4).upper(), "appointment_update", f"Appointment {requested.lower()}", f"Appointment {appointment_id} is now {requested.lower()}.", recipient, hospital_id_for(user), now))
+        log_audit(c, user, "update_appointment", "appointment", appointment_id, now)
     background_tasks.add_task(send_alert_email, recipient_email, f"Appointment {requested.lower()}", f"Appointment request {appointment_id} is now {requested.lower()}. Sign in to the Artery Medical portal for details.")
     return {"success": True, "status": requested, "emailAlert": "queued when SMTP is configured"}
 
 # ----------------- CASE MANAGEMENT -----------------
 @app.get("/api/cases")
 def get_cases(search: str = "", modality: str = "all", status: str = "all", region: str = "all", user=Depends(clinical_user)):
-    query = "SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json FROM scans s JOIN patients p ON p.patient_id=s.patient_id WHERE 1=1"
-    args = []
+    query = "SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json FROM scans s JOIN patients p ON p.patient_id=s.patient_id WHERE s.hospital_id=? AND p.hospital_id=?"
+    args = [hospital_id_for(user), hospital_id_for(user)]
     if search:
         query += " AND (lower(s.id) LIKE ? OR lower(s.patient_id) LIKE ? OR lower(s.anatomical_region) LIKE ? OR lower(s.modality) LIKE ?)"
         q = f"%{search.lower().strip()}%"
@@ -1243,29 +2014,39 @@ def get_cases(search: str = "", modality: str = "all", status: str = "all", regi
 def create_case(body: CaseBody, user=Depends(clinical_user)):
     case_id = body.id.strip() if body.id else "INF-CAS-" + datetime.now().strftime("%Y%m%d") + "-" + secrets.token_hex(2).upper()
     patient_id = body.patientId.strip().upper()
+    hospital_id = hospital_id_for(user)
     with connect() as c:
         if c.execute("SELECT 1 FROM scans WHERE id=?", (case_id,)).fetchone():
             raise HTTPException(409, "Case ID already exists")
+        patient = c.execute("SELECT hospital_id FROM patients WHERE patient_id=?", (patient_id,)).fetchone()
+        if patient and patient["hospital_id"] != hospital_id:
+            raise HTTPException(409, "That patient identifier is already in use at another hospital. Use a hospital-specific patient identifier.")
+        if patient:
+            c.execute(
+                "UPDATE patients SET age=?,gender=?,medical_history=?,risk_factors_json=? WHERE patient_id=? AND hospital_id=?",
+                (body.age, body.gender or "Not Specified", body.medicalHistory or "", json.dumps(body.riskFactors), patient_id, hospital_id),
+            )
+        else:
+            c.execute(
+                "INSERT INTO patients(patient_id,age,gender,medical_history,risk_factors_json,hospital_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                (patient_id, body.age, body.gender or "Not Specified", body.medicalHistory or "", json.dumps(body.riskFactors), hospital_id, now_iso()),
+            )
         c.execute(
-            "INSERT INTO patients(patient_id,age,gender,medical_history,risk_factors_json,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(patient_id) DO UPDATE SET age=excluded.age,gender=excluded.gender,medical_history=excluded.medical_history,risk_factors_json=excluded.risk_factors_json",
-            (patient_id, body.age, body.gender or "Not Specified", body.medicalHistory or "", json.dumps(body.riskFactors), now_iso())
+            "INSERT INTO scans(id,patient_id,modality,anatomical_region,scan_date,clinical_notes,status,model_version,hospital_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (case_id, patient_id, body.modality, body.anatomicalRegion, body.scanDate or datetime.now().date().isoformat(), body.clinicalNotes or "", "Pending", "Infosys-ArteryNet-v2.4", hospital_id, now_iso())
         )
+        log_audit(c, user, "create_case", "scan", case_id)
         c.execute(
-            "INSERT INTO scans(id,patient_id,modality,anatomical_region,scan_date,clinical_notes,status,model_version,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (case_id, patient_id, body.modality, body.anatomicalRegion, body.scanDate or datetime.now().date().isoformat(), body.clinicalNotes or "", "Pending", "Infosys-ArteryNet-v2.4", now_iso())
+            "INSERT INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,?,?,?,0,?)",
+            ("NOTIF-" + secrets.token_hex(4).upper(), "case_uploaded", "New case ready for review", f"Case {case_id} was created for patient {patient_id}. Upload an angiography image to begin review.", case_id, patient_id, hospital_id, now_iso()),
         )
-        c.execute("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)", (user["id"], "create_case", "scan", case_id, now_iso()))
-        c.execute(
-            "INSERT INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,?,?,0,?)",
-            ("NOTIF-" + secrets.token_hex(4).upper(), "case_uploaded", "New case ready for review", f"Case {case_id} was created for patient {patient_id}. Upload an angiography image to begin review.", case_id, patient_id, now_iso()),
-        )
-        row = c.execute("SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json FROM scans s JOIN patients p ON p.patient_id=s.patient_id WHERE s.id=?", (case_id,)).fetchone()
+        row = c.execute("SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json FROM scans s JOIN patients p ON p.patient_id=s.patient_id WHERE s.id=? AND s.hospital_id=? AND p.hospital_id=?", (case_id, hospital_id, hospital_id)).fetchone()
     return case_public(row)
 
 @app.get("/api/cases/{case_id}")
 def get_case(case_id: str, user=Depends(clinical_user)):
     with connect() as c:
-        row = c.execute("SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json FROM scans s JOIN patients p ON p.patient_id=s.patient_id WHERE s.id=?", (case_id,)).fetchone()
+        row = c.execute("SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json FROM scans s JOIN patients p ON p.patient_id=s.patient_id WHERE s.id=? AND s.hospital_id=? AND p.hospital_id=?", (case_id, hospital_id_for(user), hospital_id_for(user))).fetchone()
     if not row:
         raise HTTPException(404, "Case not found")
     return case_public(row)
@@ -1383,10 +2164,9 @@ def update_case(case_id: str, updates: dict[str, Any], user=Depends(clinical_use
         raise HTTPException(400, "No supported fields to update")
     allowed["updated_at"] = now_iso()
     with connect() as c:
-        if not c.execute("SELECT 1 FROM scans WHERE id=?", (case_id,)).fetchone():
-            raise HTTPException(404, "Case not found")
-        c.execute("UPDATE scans SET " + ",".join(f"{k}=?" for k in allowed) + " WHERE id=?", [*allowed.values(), case_id])
-        row = c.execute("SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json FROM scans s JOIN patients p ON p.patient_id=s.patient_id WHERE s.id=?", (case_id,)).fetchone()
+        require_case_in_hospital(c, case_id, user)
+        c.execute("UPDATE scans SET " + ",".join(f"{k}=?" for k in allowed) + " WHERE id=? AND hospital_id=?", [*allowed.values(), case_id, hospital_id_for(user)])
+        row = c.execute("SELECT s.*,p.age,p.gender,p.medical_history,p.risk_factors_json FROM scans s JOIN patients p ON p.patient_id=s.patient_id WHERE s.id=? AND s.hospital_id=? AND p.hospital_id=?", (case_id, hospital_id_for(user), hospital_id_for(user))).fetchone()
     return case_public(row)
 
 # ----------------- SCAN UPLOAD -----------------
@@ -1397,9 +2177,7 @@ async def upload_medical_image(case_id: str, file: UploadFile = File(...), user=
     if not any(low.endswith(ext) for ext in ALLOWED_EXTS):
         raise HTTPException(415, "Unsupported medical image format. Supported: .dcm, .nii, .png, .jpg")
     with connect() as c:
-        row = c.execute("SELECT * FROM scans WHERE id=?", (case_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Case not found")
+        row = require_case_in_hospital(c, case_id, user)
     case_dir = UPLOAD_DIR / re.sub(r"[^A-Za-z0-9_-]", "_", case_id)
     case_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
@@ -1454,12 +2232,13 @@ async def upload_medical_image(case_id: str, file: UploadFile = File(...), user=
     }
     scan_status = "Video Ready for Frame Analysis" if is_video else "Image Quality Check Failed" if quality_issue else "Ready for Analysis"
     with connect() as c:
+        require_case_in_hospital(c, case_id, user)
         c.execute("DELETE FROM segmentation_results WHERE scan_id=?", (case_id,))
         c.execute("UPDATE reports SET status='Superseded' WHERE scan_id=?", (case_id,))
-        c.execute("UPDATE scans SET file_info_json=?,file_path=?,status=?,updated_at=? WHERE id=?", (json.dumps(info), str(dest), scan_status, now_iso(), case_id))
-        c.execute("INSERT INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,?,?,0,?)",
-                  ("NOTIF-" + secrets.token_hex(4).upper(), "upload_completed", "Scan Uploaded" if not quality_issue else "Scan Quality Check Failed", f"Original scan {name} is preserved for review. " + (f"Analysis was blocked: {quality_issue}" if quality_issue else "Click 'Run AI Analysis' to initiate."), case_id, row["patient_id"], now_iso()))
-        c.execute("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)", (user["id"], "upload_scan", "scan", case_id, now_iso()))
+        c.execute("UPDATE scans SET file_info_json=?,file_path=?,status=?,updated_at=? WHERE id=? AND hospital_id=?", (json.dumps(info), str(dest), scan_status, now_iso(), case_id, hospital_id_for(user)))
+        c.execute("INSERT INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,?,?,?,0,?)",
+                  ("NOTIF-" + secrets.token_hex(4).upper(), "upload_completed", "Scan Uploaded" if not quality_issue else "Scan Quality Check Failed", f"Original scan {name} is preserved for review. " + (f"Analysis was blocked: {quality_issue}" if quality_issue else "Click 'Run AI Analysis' to initiate."), case_id, row["patient_id"], hospital_id_for(user), now_iso()))
+        log_audit(c, user, "upload_scan", "scan", case_id)
     if quality_issue:
         raise HTTPException(422, quality_issue)
     return {"success": True, "fileInfo": info, "qualityCheck": quality_check, "message": "Video uploaded. Choose a timestamp in the viewer to analyze a frame." if is_video else "Medical scan uploaded and ready for automated AI analysis."}
@@ -1502,7 +2281,7 @@ def persist_analysis_result(case_id, scan_row, analysis_res, user, job_message=N
              analysis_res["confidence_score"], analysis_res["inference_time_ms"],
              json.dumps(analysis_res["clinical_recommendations"]), json.dumps(visuals), now_iso())
         )
-        c.execute("UPDATE scans SET status='Completed',model_version=?,updated_at=? WHERE id=?", (analysis_res["model_version"], now_iso(), case_id))
+        c.execute("UPDATE scans SET status='Completed',model_version=?,updated_at=? WHERE id=? AND hospital_id=?", (analysis_res["model_version"], now_iso(), case_id, hospital_id_for(user)))
         frame_note = f" Video frame at {analysis_res['video_frame']['time_seconds']:.2f}s was analyzed." if analysis_res.get("video_frame") else ""
         summary = (f"Research-only QCA candidate analysis completed for {case_id}: {len(analysis_res['candidate_regions'])} candidate region(s) proposed. " if analysis_res["candidate_regions"] else f"No QCA candidate region was proposed for {case_id}. ") + f"This is not a confirmed stenosis diagnosis; clinician review is required.{frame_note}"
         c.execute(
@@ -1511,18 +2290,16 @@ def persist_analysis_result(case_id, scan_row, analysis_res, user, job_message=N
             (report_id, case_id, summary, "Infosys ArteryNet AI Diagnostic System", analysis_res["severity"], analysis_res["narrowing_percentage"], now_iso())
         )
         c.execute(
-            "INSERT INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,?,?,0,?)",
-            ("NOTIF-" + secrets.token_hex(4).upper(), "analysis_completed", "Automated artery analysis completed", summary, case_id, scan_row["patient_id"], now_iso())
+            "INSERT INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,?,?,?,0,?)",
+            ("NOTIF-" + secrets.token_hex(4).upper(), "analysis_completed", "Automated artery analysis completed", summary, case_id, scan_row["patient_id"], hospital_id_for(user), now_iso())
         )
-        c.execute("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)", (user["id"], "run_ai_analysis", "scan", case_id, now_iso()))
+        log_audit(c, user, "run_ai_analysis", "scan", case_id)
 
 
 @app.post("/api/cases/{case_id}/analyze")
 def run_ai_analysis(case_id: str, user=Depends(clinical_user)):
     with connect() as c:
-        row = c.execute("SELECT * FROM scans WHERE id=?", (case_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Case not found")
+        row = require_case_in_hospital(c, case_id, user)
 
     scan_file_path = locate_case_image(row, case_id)
 
@@ -1550,9 +2327,7 @@ def run_ai_analysis(case_id: str, user=Depends(clinical_user)):
 @app.post("/api/cases/{case_id}/analyze-video-frame")
 def analyze_video_frame(case_id: str, body: VideoFrameBody, user=Depends(clinical_user)):
     with connect() as c:
-        row = c.execute("SELECT * FROM scans WHERE id=?", (case_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Case not found")
+        row = require_case_in_hospital(c, case_id, user)
     video_path = locate_case_image(row, case_id)
     if not video_path or video_path.suffix.lower() not in VIDEO_EXTS:
         raise HTTPException(415, "This case does not have a supported angiography video.")
@@ -1607,9 +2382,7 @@ def analyze_video_frame(case_id: str, body: VideoFrameBody, user=Depends(clinica
 @app.post("/api/cases/{case_id}/denoise-preview")
 def create_case_denoising_preview(case_id: str, user=Depends(clinical_user)):
     with connect() as c:
-        scan = c.execute("SELECT * FROM scans WHERE id=?", (case_id,)).fetchone()
-    if not scan:
-        raise HTTPException(404, "Case not found.")
+        scan = require_case_in_hospital(c, case_id, user)
     image_path = locate_case_image(scan, case_id)
     if not image_path:
         raise HTTPException(404, "No readable scan file is linked to this case.")
@@ -1649,9 +2422,11 @@ def approve_case_report(case_id: str, body: ReportApprovalBody, background_tasks
         raise HTTPException(403, "Only an authorized doctor or clinician can approve patient reports.")
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", body.patientEmail.strip()):
         raise HTTPException(422, "Enter a valid patient account email address.")
+    hospital_id = hospital_id_for(user)
     with connect() as c:
-        patient = c.execute("SELECT id,name,email FROM users WHERE lower(email)=lower(?) AND role='Patient'", (str(body.patientEmail),)).fetchone()
-        report = c.execute("SELECT r.id,r.scan_id,s.patient_id,s.status,s.file_path,s.file_info_json,sr.visualizations_json FROM reports r JOIN scans s ON s.id=r.scan_id LEFT JOIN segmentation_results sr ON sr.scan_id=s.id WHERE r.scan_id=? ORDER BY sr.created_at DESC LIMIT 1", (case_id,)).fetchone()
+        require_case_in_hospital(c, case_id, user)
+        patient = c.execute("SELECT id,name,email FROM users WHERE lower(email)=lower(?) AND role='Patient' AND hospital_id=?", (str(body.patientEmail), hospital_id)).fetchone()
+        report = c.execute("SELECT r.id,r.scan_id,s.patient_id,s.status,s.file_path,s.file_info_json,sr.visualizations_json FROM reports r JOIN scans s ON s.id=r.scan_id LEFT JOIN segmentation_results sr ON sr.scan_id=s.id WHERE r.scan_id=? AND s.hospital_id=? ORDER BY sr.created_at DESC LIMIT 1", (case_id, hospital_id)).fetchone()
         result = c.execute("SELECT id FROM segmentation_results WHERE scan_id=? ORDER BY created_at DESC LIMIT 1", (case_id,)).fetchone()
         if not report:
             raise HTTPException(404, "No saved AI analysis report exists for this case.")
@@ -1673,17 +2448,16 @@ def approve_case_report(case_id: str, body: ReportApprovalBody, background_tasks
             raise HTTPException(403, "Report release requires an appointment relationship between this patient and doctor.")
         now = now_iso()
         c.execute("UPDATE reports SET status='Approved',author=?,reviewed_by=?,doctor_comments=?,patient_user_id=?,approved_at=? WHERE id=?", (user["name"], user["id"], body.doctorComments.strip(), patient["id"], now, report["id"]))
-        c.execute("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)", (user["id"], "approve_patient_report", "report", report["id"], now))
-        c.execute("INSERT INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,?,?,0,?)", ("NOTIF-" + secrets.token_hex(4).upper(), "report_approved", "Doctor-approved angiography report", f"A coronary angiography report for case {case_id} is now available in your Medical Reports.", case_id, patient["id"], now))
+        log_audit(c, user, "approve_patient_report", "report", report["id"], now)
+        c.execute("INSERT INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,?,?,?,0,?)", ("NOTIF-" + secrets.token_hex(4).upper(), "report_approved", "Doctor-approved angiography report", f"A coronary angiography report for case {case_id} is now available in your Medical Reports.", case_id, patient["id"], hospital_id, now))
     background_tasks.add_task(send_alert_email, patient["email"], "A doctor-approved report is available", f"A report for case {case_id} has been approved. Sign in to your patient portal to view it or contact your clinic with questions.")
     return {"success": True, "reportId": report["id"], "status": "Approved", "patientName": patient["name"], "approvedAt": now, "emailAlert": "queued when SMTP is configured"}
 
 @app.get("/api/cases/{case_id}/review-annotations")
 def get_review_annotations(case_id: str, user=Depends(clinical_user)):
     with connect() as c:
-        if not c.execute("SELECT 1 FROM scans WHERE id=?", (case_id,)).fetchone():
-            raise HTTPException(404, "Case not found")
-        rows = c.execute('''SELECT a.id,a.candidate_id,a.decision,a.comment,a.created_at,a.updated_at,u.name author
+        require_case_in_hospital(c, case_id, user)
+        rows = c.execute('''SELECT a.id,a.candidate_id,a.decision,a.vessel_segment,a.comment,a.created_at,a.updated_at,u.name author
             FROM review_annotations a JOIN users u ON u.id=a.author_id
             WHERE a.scan_id=? ORDER BY a.updated_at DESC''', (case_id,)).fetchall()
     return [dict(row) for row in rows]
@@ -1693,15 +2467,13 @@ def save_review_annotation(case_id: str, body: ReviewAnnotationBody, user=Depend
     now = now_iso()
     annotation_id = "ANN-" + hashlib.sha256(f"{case_id}:{user['id']}:{body.candidateId}".encode()).hexdigest()[:12].upper()
     with connect() as c:
-        if not c.execute("SELECT 1 FROM scans WHERE id=?", (case_id,)).fetchone():
-            raise HTTPException(404, "Case not found")
-        c.execute('''INSERT INTO review_annotations(id,scan_id,author_id,candidate_id,decision,comment,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(scan_id,author_id,candidate_id) DO UPDATE SET
-            decision=excluded.decision,comment=excluded.comment,updated_at=excluded.updated_at''',
-            (annotation_id, case_id, user["id"], body.candidateId, body.decision, body.comment.strip(), now, now))
-        c.execute("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)",
-            (user["id"], "save_review_annotation", "scan", case_id, now))
-    return {"success": True, "candidateId": body.candidateId, "decision": body.decision, "updatedAt": now}
+        require_case_in_hospital(c, case_id, user)
+        c.execute('''INSERT INTO review_annotations(id,scan_id,author_id,candidate_id,decision,vessel_segment,comment,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scan_id,author_id,candidate_id) DO UPDATE SET
+            decision=excluded.decision,vessel_segment=excluded.vessel_segment,comment=excluded.comment,updated_at=excluded.updated_at''',
+            (annotation_id, case_id, user["id"], body.candidateId, body.decision, body.vesselSegment, body.comment.strip(), now, now))
+        log_audit(c, user, "save_review_annotation", "scan", case_id, now)
+    return {"success": True, "candidateId": body.candidateId, "decision": body.decision, "vesselSegment": body.vesselSegment, "updatedAt": now}
 
 @app.get("/api/patient/reports")
 def get_patient_reports(user=Depends(current_user)):
@@ -1720,11 +2492,11 @@ def get_patient_reports(user=Depends(current_user)):
                 SELECT latest.id FROM segmentation_results latest
                 WHERE latest.scan_id=s.id ORDER BY latest.created_at DESC LIMIT 1
             )
-            WHERE r.status='Approved' AND r.patient_user_id=? ORDER BY r.approved_at DESC''', (user["id"],)).fetchall()
+            WHERE r.status='Approved' AND r.patient_user_id=? AND s.hospital_id=?
+            ORDER BY r.approved_at DESC''', (user["id"], hospital_id_for(user))).fetchall()
         now = now_iso()
         for row in rows:
-            c.execute("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)",
-                (user["id"], "view_patient_report", "report", row["id"], now))
+            log_audit(c, user, "view_patient_report", "report", row["id"], now)
     reports = []
     for row in rows:
         image_path = locate_case_image(row, row["scan_id"])
@@ -1739,9 +2511,7 @@ def get_patient_reports(user=Depends(current_user)):
 @app.get("/api/cases/{case_id}/analysis")
 def get_case_analysis(case_id: str, user=Depends(clinical_user)):
     with connect() as c:
-        scan = c.execute("SELECT file_path,file_info_json FROM scans WHERE id=?", (case_id,)).fetchone()
-        if not scan:
-            raise HTTPException(404, "Case not found")
+        scan = require_case_in_hospital(c, case_id, user)
         scan_path = locate_case_image(scan, case_id)
         quality_check = None
         if scan_path and scan_path.suffix.lower() not in VIDEO_EXTS:
@@ -1760,8 +2530,7 @@ def get_case_analysis(case_id: str, user=Depends(clinical_user)):
         if row:
             report_row = c.execute("SELECT id FROM reports WHERE scan_id=? ORDER BY created_at DESC LIMIT 1", (case_id,)).fetchone()
             if report_row:
-                c.execute("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)",
-                    (user["id"], "view_report_detail", "report", report_row["id"], now_iso()))
+                log_audit(c, user, "view_report_detail", "report", report_row["id"])
     if not row:
         return {
             "caseId": case_id,
@@ -1892,8 +2661,8 @@ def activity_logs(limit: int = Query(100, ge=1, le=500), user=Depends(clinical_u
         rows = c.execute(
             """SELECT a.id,a.user_id,a.action,a.entity_type,a.entity_id,a.created_at,u.name AS actor_name
                FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id
-               ORDER BY a.created_at DESC,a.id DESC LIMIT ?""",
-            (limit,),
+               WHERE a.hospital_id=? ORDER BY a.created_at DESC,a.id DESC LIMIT ?""",
+            (hospital_id_for(user), limit),
         ).fetchall()
     return [{
         "id": row["id"],
@@ -1924,10 +2693,7 @@ def feature_management_access(user=Depends(current_user)):
     return {"canManage": feature_manager_access(user)}
 
 def feature_audit(c, user, action, entity_id):
-    c.execute(
-        "INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)",
-        (user["id"], action, "feature_flag", entity_id, now_iso()),
-    )
+    log_audit(c, user, action, "feature_flag", entity_id)
 
 def feature_environment_or_404(c, environment_id):
     row = c.execute("SELECT id,name FROM feature_environments WHERE id=?", (environment_id,)).fetchone()
@@ -1992,8 +2758,9 @@ def feature_summary(environment_id: str = "development", user=Depends(current_us
         recent_events = c.execute(
             """SELECT a.id,a.action,a.entity_id,a.created_at,u.name actor
                FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id
-               WHERE a.entity_type IN ('feature_flag','feature_environment')
-               ORDER BY a.created_at DESC,a.id DESC LIMIT 8"""
+               WHERE a.hospital_id=? AND a.entity_type IN ('feature_flag','feature_environment')
+               ORDER BY a.created_at DESC,a.id DESC LIMIT 8""",
+            (hospital_id_for(user),),
         ).fetchall()
     return {
         "totalFlags": total_flags,
@@ -2274,8 +3041,9 @@ def assistant_reply(body: AssistantBody, user=Depends(current_user)):
         return {"answer": answer, "scope": "Patient portal assistant. It does not provide diagnosis, treatment advice, or prescriptions."}
 
     with connect() as c:
-        counts = c.execute("SELECT COUNT(*) total, SUM(CASE WHEN status='Pending' THEN 1 ELSE 0 END) pending, SUM(CASE WHEN status='In Progress' THEN 1 ELSE 0 END) in_progress, SUM(CASE WHEN status='Completed' THEN 1 ELSE 0 END) completed FROM scans").fetchone()
-        reports = c.execute("SELECT COUNT(*) FROM reports WHERE status='Completed'").fetchone()[0]
+        hospital_id = hospital_id_for(user)
+        counts = c.execute("SELECT COUNT(*) total, SUM(CASE WHEN status='Pending' THEN 1 ELSE 0 END) pending, SUM(CASE WHEN status='In Progress' THEN 1 ELSE 0 END) in_progress, SUM(CASE WHEN status='Completed' THEN 1 ELSE 0 END) completed FROM scans WHERE hospital_id=?", (hospital_id,)).fetchone()
+        reports = c.execute("SELECT COUNT(*) FROM reports r JOIN scans s ON s.id=r.scan_id WHERE r.status='Completed' AND s.hospital_id=?", (hospital_id,)).fetchone()[0]
     if any(word in prompt for word in ("pending", "queue", "awaiting")):
         answer = f"There are {counts['pending'] or 0} cases pending analysis. Open Cases and choose the Pending filter to review them."
     elif any(word in prompt for word in ("report", "completed")):
@@ -2566,17 +3334,19 @@ def get_reports(user=Depends(clinical_user)):
                FROM reports r
                JOIN scans s ON s.id=r.scan_id
                LEFT JOIN segmentation_results sr ON sr.scan_id=s.id
-               ORDER BY r.created_at DESC'''
+               WHERE s.hospital_id=?
+               ORDER BY r.created_at DESC''',
+            (hospital_id_for(user),),
         ).fetchall()
         now = now_iso()
         for row in rows:
-            c.execute("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,created_at) VALUES(?,?,?,?,?)",
-                (user["id"], "view_report", "report", row["id"], now))
+            log_audit(c, user, "view_report", "report", row["id"], now)
     reports = []
     for r in rows:
         visualizations = json_load(r["visualizations_json"], {})
         reports.append({
             "id": r["id"], "caseId": r["scan_id"], "patientId": r["patient_id"],
+            "patientAccountId": r["patient_user_id"],
             "date": r["scan_date"], "modality": r["modality"].split(" ")[0],
             "region": r["anatomical_region"], "status": r["status"],
             "author": r["author"], "summary": r["summary"],
@@ -2611,23 +3381,24 @@ def email_alert_status(user=Depends(current_user)):
 
 @app.get("/api/notifications")
 def get_notifications(user=Depends(current_user)):
+    hospital_id = hospital_id_for(user)
     with connect() as c:
         if str(user["role"]).lower() == "patient":
-            rows = c.execute("SELECT * FROM notifications WHERE patient_id=? ORDER BY created_at DESC LIMIT 200", (user["id"],)).fetchall()
+            rows = c.execute("SELECT * FROM notifications WHERE patient_id=? AND hospital_id=? ORDER BY created_at DESC LIMIT 200", (user["id"], hospital_id)).fetchall()
             return [{"id": r["id"], "type": r["type"], "title": r["title"], "message": r["message"], "caseId": r["case_id"], "patientId": None, "timestamp": r["created_at"], "read": bool(r["read"])} for r in rows]
-        totals = c.execute("SELECT COUNT(*) AS total, SUM(CASE WHEN status='Pending' THEN 1 ELSE 0 END) AS pending FROM scans").fetchone()
-        first_pending = c.execute("SELECT id,patient_id FROM scans WHERE status='Pending' ORDER BY created_at DESC LIMIT 1").fetchone()
-        report_count = c.execute("SELECT COUNT(*) FROM reports WHERE status='Completed'").fetchone()[0]
+        totals = c.execute("SELECT COUNT(*) AS total, SUM(CASE WHEN status='Pending' THEN 1 ELSE 0 END) AS pending FROM scans WHERE hospital_id=?", (hospital_id,)).fetchone()
+        first_pending = c.execute("SELECT id,patient_id FROM scans WHERE status='Pending' AND hospital_id=? ORDER BY created_at DESC LIMIT 1", (hospital_id,)).fetchone()
+        report_count = c.execute("SELECT COUNT(*) FROM reports r JOIN scans s ON s.id=r.scan_id WHERE r.status='Completed' AND s.hospital_id=?", (hospital_id,)).fetchone()[0]
         created = now_iso()
         summaries = [
-            ("NOTIF-REGISTRY-SUMMARY", "case_registry", "Registered case registry", f"{totals['total'] or 0} clinical cases are registered and searchable in the case registry.", None, None, created),
-            ("NOTIF-PENDING-SUMMARY", "pending_cases", "Cases awaiting analysis", f"{totals['pending'] or 0} cases are pending analysis." + (f" Open {first_pending['id']} to review the queue." if first_pending else ""), first_pending["id"] if first_pending else None, first_pending["patient_id"] if first_pending else None, created),
-            ("NOTIF-REPORTS-SUMMARY", "reports_ready", "Completed reports available", f"{report_count} completed diagnostic reports are available in Reports.", None, None, created),
+            (f"NOTIF-REGISTRY-{hospital_id}", "case_registry", "Registered case registry", f"{totals['total'] or 0} clinical cases are registered and searchable in the case registry.", None, None, created),
+            (f"NOTIF-PENDING-{hospital_id}", "pending_cases", "Cases awaiting analysis", f"{totals['pending'] or 0} cases are pending analysis." + (f" Open {first_pending['id']} to review the queue." if first_pending else ""), first_pending["id"] if first_pending else None, first_pending["patient_id"] if first_pending else None, created),
+            (f"NOTIF-REPORTS-{hospital_id}", "reports_ready", "Completed reports available", f"{report_count} completed diagnostic reports are available in Reports.", None, None, created),
         ]
         for item in summaries:
-            c.execute("INSERT OR IGNORE INTO notifications(id,type,title,message,case_id,patient_id,read,created_at) VALUES(?,?,?,?,?,?,0,?)", item)
-            c.execute("UPDATE notifications SET message=?,case_id=?,patient_id=? WHERE id=?", (item[3], item[4], item[5], item[0]))
-        rows = c.execute("SELECT * FROM notifications ORDER BY created_at DESC LIMIT 200").fetchall()
+            c.execute("INSERT OR IGNORE INTO notifications(id,type,title,message,case_id,patient_id,hospital_id,read,created_at) VALUES(?,?,?,?,?,?,?,0,?)", (*item[:6], hospital_id, item[6]))
+            c.execute("UPDATE notifications SET message=?,case_id=?,patient_id=? WHERE id=? AND hospital_id=?", (item[3], item[4], item[5], item[0], hospital_id))
+        rows = c.execute("SELECT * FROM notifications WHERE hospital_id=? ORDER BY created_at DESC LIMIT 200", (hospital_id,)).fetchall()
     return [
         {
             "id": r["id"], "type": r["type"], "title": r["title"],
@@ -2642,9 +3413,9 @@ def get_notifications(user=Depends(current_user)):
 def mark_notification(notification_id: str, user=Depends(current_user)):
     with connect() as c:
         if str(user["role"]).lower() == "patient":
-            cur = c.execute("UPDATE notifications SET read=1 WHERE id=? AND patient_id=?", (notification_id, user["id"]))
+            cur = c.execute("UPDATE notifications SET read=1 WHERE id=? AND patient_id=? AND hospital_id=?", (notification_id, user["id"], hospital_id_for(user)))
         else:
-            cur = c.execute("UPDATE notifications SET read=1 WHERE id=?", (notification_id,))
+            cur = c.execute("UPDATE notifications SET read=1 WHERE id=? AND hospital_id=?", (notification_id, hospital_id_for(user)))
         if cur.rowcount == 0:
             raise HTTPException(404, "Notification not found")
     return {"success": True}
@@ -2652,15 +3423,15 @@ def mark_notification(notification_id: str, user=Depends(current_user)):
 @app.post("/api/notifications/read-all")
 def mark_all_notifications(user=Depends(current_user)):
     with connect() as c:
-        if str(user["role"]).lower() == "patient": c.execute("UPDATE notifications SET read=1 WHERE patient_id=?", (user["id"],))
-        else: c.execute("UPDATE notifications SET read=1")
+        if str(user["role"]).lower() == "patient": c.execute("UPDATE notifications SET read=1 WHERE patient_id=? AND hospital_id=?", (user["id"], hospital_id_for(user)))
+        else: c.execute("UPDATE notifications SET read=1 WHERE hospital_id=?", (hospital_id_for(user),))
     return {"success": True}
 
 @app.delete("/api/notifications")
 def clear_notifications(user=Depends(current_user)):
     with connect() as c:
-        if str(user["role"]).lower() == "patient": c.execute("DELETE FROM notifications WHERE patient_id=?", (user["id"],))
-        else: c.execute("DELETE FROM notifications")
+        if str(user["role"]).lower() == "patient": c.execute("DELETE FROM notifications WHERE patient_id=? AND hospital_id=?", (user["id"], hospital_id_for(user)))
+        else: c.execute("DELETE FROM notifications WHERE hospital_id=?", (hospital_id_for(user),))
     return []
 
 @app.get("/api/profile")
@@ -2690,10 +3461,16 @@ def change_password(body: PasswordBody, user=Depends(current_user)):
         raise HTTPException(400, "Current password is incorrect")
     if body.newPassword != body.confirmPassword:
         raise HTTPException(400, "New password and confirmation do not match")
-    if len(body.newPassword) < 6:
-        raise HTTPException(400, "New password must be at least 6 characters")
+    if len(body.newPassword) < 10:
+        raise HTTPException(400, "New password must be at least 10 characters.")
     with connect() as c:
         c.execute("UPDATE users SET password_hash=? WHERE id=?", (password_hash(body.newPassword), user["id"]))
+        c.execute(
+            """UPDATE auth_sessions SET revoked_at=?
+               WHERE user_id=? AND token_hash<>? AND revoked_at IS NULL""",
+            (now_iso(), user["id"], user["_session_hash"]),
+        )
+        log_audit(c, user, "change_password", "account", user["id"])
     return {"success": True, "message": "Password updated successfully"}
 
 @app.get("/api/files/{case_id}")
@@ -2703,12 +3480,12 @@ def download_scan(case_id: str, auth: str = "", authorization: Optional[str] = H
     if not user_id:
         raise HTTPException(status_code=401, detail="Authentication required")
     with connect() as c:
-        account = c.execute("SELECT id,role FROM users WHERE id=?", (user_id,)).fetchone()
+        account = c.execute("SELECT id,role,hospital_id FROM users WHERE id=?", (user_id,)).fetchone()
         if not account:
             raise HTTPException(status_code=401, detail="User not found")
         if account["role"] == "Patient":
             raise HTTPException(status_code=403, detail="Scan images are restricted to the clinical workspace.")
-        row = c.execute("SELECT file_path FROM scans WHERE id=?", (case_id,)).fetchone()
+        row = c.execute("SELECT file_path FROM scans WHERE id=? AND hospital_id=?", (case_id, account["hospital_id"])).fetchone()
     if not row or not row["file_path"] or not Path(row["file_path"]).exists():
         raise HTTPException(404, "No uploaded scan file found on disk for this case")
     p = Path(row["file_path"])
@@ -2721,8 +3498,8 @@ def dicom_frame(case_id: str, frame_index: int, auth: str = "", authorization: O
     if not user_id:
         raise HTTPException(status_code=401, detail="Authentication required")
     with connect() as c:
-        account = c.execute("SELECT id,role FROM users WHERE id=?", (user_id,)).fetchone()
-        row = c.execute("SELECT file_path FROM scans WHERE id=?", (case_id,)).fetchone()
+        account = c.execute("SELECT id,role,hospital_id FROM users WHERE id=?", (user_id,)).fetchone()
+        row = c.execute("SELECT file_path FROM scans WHERE id=? AND hospital_id=?", (case_id, account["hospital_id"] if account else "")).fetchone()
     if not account or account["role"] == "Patient":
         raise HTTPException(status_code=403, detail="DICOM frames are restricted to the clinical workspace.")
     if not row or not row["file_path"] or not Path(row["file_path"]).is_file():

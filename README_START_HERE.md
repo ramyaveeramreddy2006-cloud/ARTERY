@@ -42,6 +42,10 @@ cd ..
 - Results & Reports: review saved case reports, export JSON/CSV, and print reports.
 - Model Evaluation and Model Registry: review local training/evaluation output and inspect actual model artifact availability and runtime load state.
 - Activity Logs: review recorded case creation, scan upload, analysis, and report approval actions.
+- PACS & DICOM Integration: search a configured per-hospital DICOMweb endpoint with QIDO-RS, import studies with WADO-RS, keep the full DICOM archive, and open the primary instance as a case. Configure endpoints and authentication in the backend environment; PACS credentials are not entered in the browser.
+- Hospital Management: enterprise administrators can create hospital tenants, review tenant-scoped membership, and issue/revoke one-time role invitations. Existing database records are assigned to the default hospital during the additive migration.
+- Security & Audit: review your active login sessions, revoke other sessions, and inspect hospital-scoped audit events. This is local/demo hardening, not a compliance certification.
+- Deployment & Operations: check API/database health and copy local Docker Compose and optional monitoring commands. Cloud deployment and horizontal API scaling are not configured; SQLite requires a single API instance.
 - Feature Management: create boolean feature flags, configure isolated Development/Staging/Production rollouts, define equality targeting rules, evaluate a subject, inspect rollout analytics, and review audit events. Management access requires an Administrator role or an email listed in `ARTERY_FEATURE_ADMIN_EMAILS`.
 - Settings: edit the signed-in user's profile and password.
 - X-rays: authenticated browser for the local ARCade coronary X-ray images and their syntax/stenosis annotation splits. Dataset samples are research data, not patient records or calibrated clinical measurements.
@@ -135,6 +139,16 @@ Create and restore local backups from PowerShell in this folder:
 ```
 
 Backups contain patient records, uploaded images, and model artifacts. Keep them in access-controlled, encrypted storage and verify recovery procedures for your deployment. For a public deployment, set `WEB_BIND_ADDRESS=0.0.0.0` only behind a TLS-enabled reverse proxy and firewall, configure production secrets and SMTP, and arrange encrypted backups for Docker volumes. This Compose setup is a deployment package; it does not create a cloud server or domain automatically.
+
+### Enterprise tenants, invitations, and PACS
+
+Before the first Docker start, add your own administrator account email to `ARTERY_ENTERPRISE_ADMIN_EMAILS` in `.env`. Register that account as a patient first, then sign in and open **Hospital Management**. The allowlisted email can create hospital tenants and issue invitations. A registration invitation is single-use, expires within the selected period, and assigns the hospital and role; clinician/researcher registration without an invitation is rejected. Do not send invitation codes or PACS credentials through chat.
+
+The starter `.env` includes empty settings for the default hospital (`HOSP-DEFAULT`). Configure its reachable HTTPS DICOMweb base URL, then choose `none`, `basic`, or `bearer` authentication and set the matching credentials in `.env`. For a hospital ID such as `HOSP-AB12`, replace hyphens with underscores and uppercase it to form the prefix `ARTERY_PACS_HOSP_AB12`. Restart the API after changing `.env`. The status page confirms configuration only; **Search studies** makes the actual PACS connectivity check. A PACS server is not bundled, so PACS search/import remains unavailable until your organization supplies a reachable DICOMweb endpoint and credentials.
+
+The migration backfills existing users, patients, scans, notifications, and audit events to `HOSP-DEFAULT`. Authentication now uses persisted sessions; existing tokens from before the migration must sign in again. Patient identifiers remain unique in the current SQLite schema, so when a patient ID already belongs to another tenant, use a hospital-specific identifier rather than reusing it.
+
+This deployment runs one API instance against local SQLite. Do not scale the API horizontally; a multi-instance deployment needs a shared database and durable object storage, followed by a migration and verification. Cloud provider resources and CI/CD deployment are not provisioned by this local setup.
 
 ## Validation and limitations
 

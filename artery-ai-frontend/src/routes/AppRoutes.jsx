@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import MainLayout from '../layouts/MainLayout';
 import Login from '../pages/Login';
@@ -40,6 +40,27 @@ import FeatureSettings from '../pages/FeatureSettings';
 import TestingVerification from '../pages/TestingVerification';
 import CaseReview from '../pages/CaseReview';
 import PatientHistory from '../pages/PatientHistory';
+import ClinicalDecisionSupport from '../pages/ClinicalDecisionSupport';
+import PatientHealthTimeline from '../pages/PatientHealthTimeline';
+import Telemedicine from '../pages/Telemedicine';
+import SmartAlertSystem from '../pages/SmartAlertSystem';
+import PacsIntegration from '../pages/PacsIntegration';
+import HospitalManagement from '../pages/HospitalManagement';
+import SecurityAuditManagement from '../pages/SecurityAuditManagement';
+import DeploymentOperations from '../pages/DeploymentOperations';
+
+const FeatureLab = lazy(() => import('../pages/FeatureLab'));
+const FEATURE_PAGE_SLUGS = [
+  'coronary-3d',
+  'stenosis-3d',
+  'qca',
+  'explainability',
+  'lesion-detection',
+  'ensemble',
+  'uncertainty',
+  'multiview',
+  'treatment-comparison',
+];
 
 export default function AppRoutes() {
   return (
@@ -66,6 +87,10 @@ export default function AppRoutes() {
         <Route path="/patient-medical-reports" element={<PatientMedicalReports />} />
         <Route path="/patient-history" element={<PatientHistory />} />
         <Route path="/case-review" element={<CaseReview />} />
+        <Route path="/clinical-decision-support" element={<ClinicalDecisionSupport />} />
+        <Route path="/patient-health-timeline" element={<PatientHealthTimeline />} />
+        <Route path="/telemedicine" element={<Telemedicine />} />
+        <Route path="/smart-alerts" element={<SmartAlertSystem />} />
         <Route path="/medicine-catalogue" element={<MedicineCatalogue />} />
         <Route path="/doctors" element={<ClinicianDirectory />} />
         <Route path="/appointments" element={<Appointments />} />
@@ -81,6 +106,20 @@ export default function AppRoutes() {
         <Route path="/model-registry" element={<ModelRegistry />} />
         <Route path="/testing-suite" element={<TestingVerification />} />
         <Route path="/activity-logs" element={<ActivityLogs />} />
+        <Route path="/pacs-integration" element={<PacsIntegration />} />
+        <Route path="/hospital-management" element={<HospitalManagement />} />
+        <Route path="/security-audit" element={<SecurityAuditManagement />} />
+        <Route path="/deployment-operations" element={<DeploymentOperations />} />
+        <Route path="/feature-lab/pacs" element={<Navigate to="/pacs-integration" replace />} />
+        <Route path="/feature-lab" element={<Suspense fallback={<div className="p-8 text-sm text-slate-500">Loading feature lab…</div>}><FeatureLab /></Suspense>} />
+        {FEATURE_PAGE_SLUGS.map(slug => (
+          <Route
+            key={slug}
+            path={`/feature-lab/${slug}`}
+            element={<Suspense fallback={<div className="p-8 text-sm text-slate-500">Loading feature…</div>}><FeatureLab pageSlug={slug} /></Suspense>}
+          />
+        ))}
+        <Route path="/feature-lab/:feature" element={<Suspense fallback={<div className="p-8 text-sm text-slate-500">Loading feature…</div>}><FeatureLab /></Suspense>} />
         <Route path="/feature-management" element={<FeatureManagementLayout />}>
           <Route index element={<FeatureDashboard />} />
           <Route path="flags" element={<FeatureFlags />} />
