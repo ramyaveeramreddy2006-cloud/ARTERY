@@ -71,7 +71,8 @@ def test_api():
 
     # 1.4 Get Authenticated User Profile
     with main.connect() as c:
-        db_user = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        db_user_row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    db_user = dict(db_user_row) if db_user_row else {}
     me_res = main.user_public(db_user)
     record_result("API", "GET /api/auth/me Profile", me_res.get("email") == "doctor01@infosys.com", f"Dept: {me_res.get('department')}")
 
