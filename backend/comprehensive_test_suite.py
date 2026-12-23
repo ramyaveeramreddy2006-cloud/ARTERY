@@ -77,13 +77,17 @@ def test_api():
 
     # 1.5 Cases Listing
     cases_payload = main.get_cases(search="", modality="all", status="all", region="all", user=db_user)
-    cases_res = cases_payload.get("cases", [])
-    record_result("API", "GET /api/cases (Registry Pagination)", len(cases_res) > 0, f"Retrieved: {len(cases_res)} cases (Total: {cases_payload.get('total')})")
+    cases_res = cases_payload.get("cases", []) if isinstance(cases_payload, dict) else (cases_payload if isinstance(cases_payload, list) else [])
+    total_cases = cases_payload.get("total", len(cases_res)) if isinstance(cases_payload, dict) else len(cases_res)
+    record_result("API", "GET /api/cases (Registry Pagination)", len(cases_res) > 0, f"Retrieved: {len(cases_res)} cases (Total: {total_cases})")
 
     # 1.6 Single Case Detail
-    first_id = cases_res[0]["id"]
-    single_case = main.get_case(first_id, user=db_user)
-    record_result("API", f"GET /api/cases/{first_id} (Detail)", single_case.get("id") == first_id, f"Patient: {single_case.get('patientId')}")
+    if cases_res:
+        first_id = cases_res[0]["id"]
+        single_case = main.get_case(first_id, user=db_user)
+        record_result("API", f"GET /api/cases/{first_id} (Detail)", single_case.get("id") == first_id, f"Patient: {single_case.get('patientId')}")
+    else:
+        record_result("API", "GET /api/cases/{id} (Detail)", False, "No cases in registry")
 
     # 1.7 Reports Listing
     reports = main.get_reports(user=db_user)

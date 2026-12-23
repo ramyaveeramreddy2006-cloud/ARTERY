@@ -3453,27 +3453,54 @@ def generate_segmentation_comparison(background_tasks: BackgroundTasks, user=Dep
 @app.get("/api/testing/verification-suite")
 def run_verification_suite_api(user=Depends(clinical_user)):
     """Runs the 4 enterprise verification suites and returns structured telemetry."""
+    import contextlib
+    import io
+    import importlib.util
+
     suite_script = BASE_DIR / "comprehensive_test_suite.py"
+    buf = io.StringIO()
     try:
-        proc = subprocess.run(
-            [sys.executable, str(suite_script)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            cwd=str(PROJECT_ROOT),
-            env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)}
-        )
-        output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
+        spec = importlib.util.spec_from_file_location("comprehensive_test_suite", str(suite_script))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.TOTAL_PASSED = 0
+        mod.TOTAL_FAILED = 0
+        mod.main = sys.modules[__name__]
+        t0 = time.time()
+        with contextlib.redirect_stdout(buf):
+            print("\n" + "#" * 84)
+            print(" INFOSYS ARTERY AI - ENTERPRISE QUALITY & VERIFICATION SUITE")
+            print(" Execution Target: Complete System Validation")
+            print("#" * 84)
+            _token, suite_user = mod.test_api()
+            mod.test_end_to_end(suite_user)
+            mod.test_security()
+            mod.test_performance(suite_user)
+            elapsed = time.time() - t0
+            print("\n" + "=" * 84)
+            print(" COMPLETE SYSTEM VERIFICATION SUMMARY")
+            print("=" * 84)
+            print(f" Total Tests Executed : {mod.TOTAL_PASSED + mod.TOTAL_FAILED}")
+            print(f" Total Passed         : {mod.TOTAL_PASSED}")
+            print(f" Total Failed         : {mod.TOTAL_FAILED}")
+            print(f" Total Execution Time : {elapsed:.2f} seconds")
+            print(f" Final System Status  : {'ALL TESTS PASSED - PRODUCTION READY' if mod.TOTAL_FAILED == 0 else 'VERIFICATION FAILED'}")
+            print("=" * 84 + "\n")
+        output = buf.getvalue()
         return {
-            "success": proc.returncode == 0,
-            "returncode": proc.returncode,
+            "success": mod.TOTAL_FAILED == 0,
+            "returncode": 0 if mod.TOTAL_FAILED == 0 else 1,
             "output": output,
             "timestamp": now_iso()
         }
     except Exception as exc:
+        import traceback
+        output = buf.getvalue() + "\n" + traceback.format_exc()
         return {
             "success": False,
+            "returncode": 1,
             "error": str(exc),
+            "output": output,
             "timestamp": now_iso()
         }
 
