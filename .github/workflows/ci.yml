@@ -1,0 +1,40 @@
+name: ArteryVision CI
+
+on:
+  push:
+    branches: [main, publish-review-updates]
+  pull_request:
+    branches: [main, publish-review-updates]
+
+jobs:
+  backend-verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r backend/requirements.txt
+      - name: Syntax check backend
+        run: python -m py_compile backend/main.py backend/ai_engine.py backend/advanced_features.py backend/comprehensive_test_suite.py
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: artery-ai-frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install frontend dependencies
+        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+      - name: Build production bundle
+        run: npm run build
