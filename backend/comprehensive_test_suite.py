@@ -177,14 +177,22 @@ def test_end_to_end(user):
     record_result("E2E", "5c. PDF / Print Export Structure", pdf_template_valid, f"Formatted for Report: {target_report['id']}")
 
     # 2.6 Schedule Appointment Consultation as Patient
+    doc_hospital_id = user.get("hospital_id")
     with main.connect() as c:
-        p_row = c.execute("SELECT * FROM users WHERE role='Patient' LIMIT 1").fetchone()
+        p_row = c.execute("SELECT * FROM users WHERE role='Patient' AND hospital_id=? LIMIT 1", (doc_hospital_id,)).fetchone()
         if not p_row:
-            c.execute("INSERT OR IGNORE INTO users(id, name, email, password_hash, role, department, institution, created_at) "
-                      "VALUES('PAT-SEC-TEST', 'Test Patient', 'pat_sec@infosys.com', 'hash', 'Patient', 'General', 'Infosys', ?)",
-                      (main.now_iso(),))
+            p_row = c.execute("SELECT * FROM users WHERE role='Patient' LIMIT 1").fetchone()
+        if not p_row:
+            c.execute("INSERT OR IGNORE INTO users(id, name, email, password_hash, role, department, institution, hospital_id, created_at) "
+                      "VALUES('PAT-SEC-TEST', 'Test Patient', 'pat_sec@infosys.com', 'hash', 'Patient', 'General', 'Infosys', ?, ?)",
+                      (doc_hospital_id, main.now_iso()))
             p_row = c.execute("SELECT * FROM users WHERE id='PAT-SEC-TEST'").fetchone()
+        elif not p_row["hospital_id"] and doc_hospital_id:
+            c.execute("UPDATE users SET hospital_id=? WHERE id=?", (doc_hospital_id, p_row["id"]))
+            p_row = c.execute("SELECT * FROM users WHERE id=?", (p_row["id"],)).fetchone()
     p_user = dict(p_row) if p_row else {}
+    if not p_user.get("hospital_id") and doc_hospital_id:
+        p_user["hospital_id"] = doc_hospital_id
 
     # Use a dynamic future timestamp so repeated test runs do not collision on the same second
     import datetime
