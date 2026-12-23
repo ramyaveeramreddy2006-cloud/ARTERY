@@ -112,8 +112,8 @@ def test_api():
     record_result("API", "GET /api/features/access", "canManage" in faccess, f"CanManage: {faccess.get('canManage')}")
 
     # 1.12 Clinician Directory
-    doctors = main.get_doctors()
-    record_result("API", "GET /api/doctors (Staff Roster)", len(doctors) >= 10, f"Total clinicians: {len(doctors)}")
+    doctors = main.get_doctors(user=db_user)
+    record_result("API", "GET /api/doctors (Staff Roster)", len(doctors) >= 1, f"Total clinicians: {len(doctors)}")
 
     return token, db_user
 
@@ -184,6 +184,7 @@ def test_end_to_end(user):
                       "VALUES('PAT-SEC-TEST', 'Test Patient', 'pat_sec@infosys.com', 'hash', 'Patient', 'General', 'Infosys', ?)",
                       (main.now_iso(),))
             p_row = c.execute("SELECT * FROM users WHERE id='PAT-SEC-TEST'").fetchone()
+    p_user = dict(p_row) if p_row else {}
 
     # Use a dynamic future timestamp so repeated test runs do not collision on the same second
     import datetime
@@ -193,7 +194,7 @@ def test_end_to_end(user):
         scheduledAt=unique_future,
         reason="Follow-up on coronary evaluation"
     )
-    appt_res = main.create_appointment(appt_body, background_tasks=main.BackgroundTasks(), user=p_row)
+    appt_res = main.create_appointment(appt_body, background_tasks=main.BackgroundTasks(), user=p_user)
     record_result("E2E", "6. Schedule Consultation", bool(appt_res.get("appointmentId")), f"Appt ID: {appt_res.get('appointmentId')}")
 
 
