@@ -85,6 +85,16 @@ export default function Appointments() {
                 <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-slate-100 pt-3 text-sm">
                   <a className="inline-flex items-center gap-1.5 text-sky-800 hover:underline" href={`mailto:${contactEmail}`}><Mail size={14}/>{contactEmail}</a>
                   {contactPhone && <a className="inline-flex items-center gap-1.5 text-sky-800 hover:underline" href={`tel:${contactPhone}`}><Phone size={14}/>{contactPhone}</a>}
+                  {appointment.status !== 'Cancelled' && (
+                    <a
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                      href={`https://meet.jit.si/ArteryVision-${encodeURIComponent(appointment.id)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Start Video Consultation
+                    </a>
+                  )}
                 </div>
 
                 {(canManage || canCancel) && (
