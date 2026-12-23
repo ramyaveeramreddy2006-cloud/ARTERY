@@ -35,9 +35,10 @@ except ImportError as exc:
     logging.getLogger(__name__).info(
         "Optional CADICA lesion detector unavailable; continuing without it: %s", exc
     )
-try:
+# Package-aware import; backend directory is already on sys.path for direct runs.
+if __package__:
     from .image_quality import inspect_grayscale_image, median_denoising_previews
-except ImportError:
+else:
     from image_quality import inspect_grayscale_image, median_denoising_previews
 
 logger = logging.getLogger(__name__)
@@ -46,4 +47,3 @@ class ArteryAIEngine:
     def __init__(self):
         self.detector = None
         self.severity_classifier = None
-        self.narrowing_regressor = None
