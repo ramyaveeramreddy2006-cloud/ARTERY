@@ -170,8 +170,10 @@ export default function AnalysisViewer() {
   const imageUrl = caseData?.fileInfo?.storedFileName
     ? isDicom ? caseDicomFrameUrl(caseData.id, dicomFrame) : caseScanUrl(caseData.id)
     : caseData?.fileInfo?.fileName ? datasetImageUrl(caseData.fileInfo.fileName) : '';
-  const qualityBlocked = qualityIssuePattern.test(`${analysisMessage} ${error}`);
-  const hasValidatedStenosisOverlay = Boolean(!qualityBlocked && analysis?.visualizations?.stenosis_overlay_b64);
+  const qualityFailed = analysis?.quality_check?.passed === false || qualityIssuePattern.test(`${analysisMessage} ${error}`);
+  // Keep the technical quality warning visible without hiding saved research overlays.
+  const qualityBlocked = !analysis && qualityFailed;
+  const hasStenosisOverlay = Boolean(analysis?.visualizations?.stenosis_overlay_b64);
   const onOriginalImageLoad = event => { const { naturalWidth, naturalHeight } = event.currentTarget; if (naturalWidth && naturalHeight) setImageDimensions({ width: naturalWidth, height: naturalHeight }); };
   const candidateStyle = candidate => { const box=candidate?.bbox_px; if (!box || !imageDimensions.width || !imageDimensions.height) return null; return { left:`${box.x/imageDimensions.width*100}%`, top:`${box.y/imageDimensions.height*100}%`, width:`${box.width/imageDimensions.width*100}%`, height:`${box.height/imageDimensions.height*100}%` }; };
   const syncComparisonZoom = event => { event.preventDefault(); const bounds=event.currentTarget.getBoundingClientRect(); const x=(event.clientX-bounds.left)/bounds.width*100; const y=(event.clientY-bounds.top)/bounds.height*100; const origin=`${Math.max(0,Math.min(100,x))}% ${Math.max(0,Math.min(100,y))}%`; document.querySelectorAll('[data-compare-image]').forEach(image=>{image.style.transformOrigin=origin;}); setZoom(current=>Math.max(50,Math.min(250,current+(event.deltaY<0?10:-10)))); };
@@ -179,7 +181,7 @@ export default function AnalysisViewer() {
   const handleSelectCandidate = candidate => { setSelectedCandidateId(candidate.candidate_id); setActiveView('stenosis'); };
   const selectedView = views.find(view => view.id === activeView);
   const currentImageUrl = isVideo && analysis?.visualizations?.original_b64 ? analysis.visualizations.original_b64 : imageUrl;
-  const comparisonImage = (hasValidatedStenosisOverlay ? analysis?.visualizations?.stenosis_overlay_b64 : '') || denoisedPreview;
+  const comparisonImage = (hasStenosisOverlay ? analysis?.visualizations?.stenosis_overlay_b64 : '') || denoisedPreview;
   const renderedImage = activeView === 'original' ? currentImageUrl : activeView === 'denoised' ? (denoisedPreview || analysis?.visualizations?.denoised_b64) : activeView === 'comparison' ? comparisonImage : (selectedView?.gradcam && !analysis?.explainability?.gradcam_available ? null : analysis?.visualizations?.[selectedView?.key]);
   const candidates = analysis?.candidate_regions || analysis?.visualizations?.candidate_regions || [];
   const selectedCandidate = candidates.find(candidate => candidate.candidate_id === selectedCandidateId) || candidates[0] || null;
@@ -190,9 +192,9 @@ export default function AnalysisViewer() {
     || (isVideo && view.id === 'original')
     || (view.id === 'denoised' && denoisedAvailable)
     || (view.id === 'comparison' && Boolean(imageUrl) && (!isVideo || Boolean(analysis?.visualizations?.original_b64)))
-    || Boolean(!qualityBlocked && analysis?.visualizations?.[view.key] && (!view.gradcam || analysis?.explainability?.gradcam_available));
-  const readabilityStatus = qualityBlocked ? 'Failed' : analysis ? 'Passed' : 'Run analysis to verify';
-  const readabilityClass = qualityBlocked ? 'text-rose-300' : analysis ? 'text-emerald-300' : 'text-slate-400';
+    || Boolean(analysis?.visualizations?.[view.key] && (!view.gradcam || analysis?.explainability?.gradcam_available));
+  const readabilityStatus = qualityFailed ? 'Failed quality check' : analysis ? 'Passed' : 'Run analysis to verify';
+  const readabilityClass = qualityFailed ? 'text-rose-300' : analysis ? 'text-emerald-300' : 'text-slate-400';
   useEffect(() => { if (analysis?.visualizations?.stenosis_overlay_b64 && activeView === 'original') setActiveView('stenosis'); else if (analysis?.visualizations?.denoised_b64 && activeView === 'original') setActiveView('denoised'); }, [analysis]);
   useEffect(() => {
     if (activeView === 'denoised' && !denoisedPreview && !denoising && !error && imageUrl) runDenoisingPreview();
@@ -209,7 +211,7 @@ export default function AnalysisViewer() {
   return <div className="min-h-[calc(100vh-128px)] overflow-hidden bg-[#0c1018] text-white">
     <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#151a24] px-4 py-3 sm:px-6"><div className="flex items-center gap-3"><Link to="/xrays" aria-label="Back to X-ray library" className="rounded-lg p-2 text-slate-300 hover:bg-white/10"><ArrowLeft size={18}/></Link><div><p className="text-[10px] font-semibold uppercase tracking-[.16em] text-sky-300">Automated Artery Analysis Report</p><h1 className="font-mono text-sm font-bold sm:text-base">{caseData.id}</h1></div></div><div className="flex items-center gap-2"><span className="hidden rounded-md border border-white/10 px-3 py-2 text-xs text-slate-300 sm:block">{caseData.modality} · {caseData.scanDate}</span>{analysis && <button type="button" onClick={printAutomatedReport} className="inline-flex items-center gap-2 rounded-lg border border-sky-300/30 px-3 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-300/10"><Printer size={14}/>Export report</button>}<button type="button" onClick={load} disabled={loading || running} className="inline-flex items-center gap-2 rounded-lg border border-white/15 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10"><RefreshCw size={14}/>Refresh</button>{!analysis && !qualityBlocked && <button type="button" onClick={runAnalysis} disabled={running} className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-3 py-2 text-xs font-bold text-white hover:bg-sky-500 disabled:opacity-50"><Play size={14}/>{running ? 'Analyzing...' : 'Run analysis'}</button>}</div></header>
     {error && !qualityIssuePattern.test(error) && <div role="alert" className="mx-4 mt-4 rounded-lg border border-rose-400/30 bg-rose-950/30 p-3 text-sm text-rose-100 sm:mx-6">{error}</div>}
-    {qualityBlocked && <p role="status" className="mx-4 mt-3 flex items-center gap-2 px-1 text-xs text-amber-200/90 sm:mx-6"><CircleAlert size={14} className="shrink-0"/><span>Analysis is paused because this scan did not pass image-quality checks.</span><Link to={`/upload?caseId=${encodeURIComponent(caseData.id)}`} className="font-semibold underline underline-offset-2">Replace scan</Link></p>}
+    {qualityFailed && <p role="status" className="mx-4 mt-3 flex items-center gap-2 px-1 text-xs text-amber-200/90 sm:mx-6"><CircleAlert size={14} className="shrink-0"/><span>{analysis ? 'Research-only visualizations are displayed, but this scan failed technical image-quality checks. Do not use these overlays as clinical findings.' : 'Analysis is paused because this scan did not pass image-quality checks.'}</span><Link to={`/upload?caseId=${encodeURIComponent(caseData.id)}`} className="font-semibold underline underline-offset-2">Replace scan</Link></p>}
     <div className="grid min-h-[calc(100vh-130px)] lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_410px]">
       <section className="flex min-h-[60vh] flex-col border-b border-white/10 lg:border-b-0 lg:border-r"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3 sm:px-6"><div className="flex flex-wrap gap-1.5">{views.map(view => <button key={view.id} type="button" disabled={!viewAvailable(view)} onClick={() => selectView(view)} className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${activeView === view.id ? 'bg-sky-500 text-white' : 'text-slate-300 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35'}`}>{view.id === 'stenosis' && analysis && candidates.length === 0 ? 'Vessel overlay (no stenosis candidate)' : view.label}</button>)}</div><span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">{selectedView?.label}</span></div>
         <div className="flex flex-wrap items-center gap-5 border-b border-white/10 bg-[#111722] px-4 py-2.5 text-[10px] text-slate-300 sm:px-6">
@@ -270,29 +272,18 @@ export default function AnalysisViewer() {
                         <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse"></span>
                         <h4 className="font-mono text-xs font-bold text-slate-200">Patient ID: {caseData.patientId} / Grad-CAM Heatmap</h4>
                       </div>
-                      <button type="button" onClick={() => setExpandedPanel({ title: 'Grad-CAM Feature Activation', image: analysis?.visualizations?.gradcam_heatmap_b64 || denoisedPreview || currentImageUrl, badge: 'Warm colors: High feature activation influencing vessel geometry prediction (U-Net Dec0 Gradients)' })} className="inline-flex items-center gap-1 text-[11px] text-sky-400 hover:text-sky-300 hover:underline">
+                      <button type="button" onClick={() => setExpandedPanel({ title: 'Grad-CAM Feature Activation', image: analysis?.visualizations?.gradcam_heatmap_b64, badge: 'Warm colors: High feature activation influencing vessel geometry prediction (U-Net Dec0 Gradients)' })} className="inline-flex items-center gap-1 text-[11px] text-sky-400 hover:text-sky-300 hover:underline">
                         <Maximize2 size={12} /> Expand single
                       </button>
                     </div>
                     <div className="relative my-2 grid h-60 w-full place-items-center overflow-hidden rounded-lg bg-black/40 border border-white/5">
                       {analysis?.visualizations?.gradcam_heatmap_b64 ? (
                         <img src={analysis.visualizations.gradcam_heatmap_b64} alt="Grad-CAM Heatmap" style={{ transform: `scale(${zoom / 100})` }} className="max-h-full max-w-full object-contain" />
-                      ) : denoisedPreview ? (
-                        <img src={denoisedPreview} alt="Denoised Preview" style={{ transform: `scale(${zoom / 100})` }} className="max-h-full max-w-full object-contain" />
-                      ) : currentImageUrl ? (
-                        <div className="relative h-full w-full grid place-items-center">
-                          <img src={currentImageUrl} alt="Scan preview" className="max-h-full max-w-full object-contain opacity-50" />
-                          <div className="absolute inset-0 grid place-items-center bg-black/60 p-4 text-center">
-                            <Activity size={24} className="mx-auto text-sky-400 animate-pulse" />
-                            <p className="mt-1 text-xs font-semibold text-slate-200">Grad-CAM Feature Activation</p>
-                            <p className="text-[10px] text-slate-400">Click &apos;Run analysis&apos; or inspect activation map</p>
-                          </div>
-                        </div>
                       ) : (
                         <div className="text-center p-4 text-slate-400">
                           <Activity size={24} className="mx-auto text-sky-400" />
                           <p className="mt-1 text-xs font-semibold text-slate-300">Grad-CAM unavailable</p>
-                          <p className="text-[10px] text-slate-500">Run analysis to compute</p>
+                          <p className="text-[10px] text-slate-500">The backend did not return a Grad-CAM map for this analysis. The original scan and denoising preview are available in their own panels.</p>
                         </div>
                       )}
                     </div>
