@@ -2650,22 +2650,27 @@ def get_case_analysis(case_id: str, user=Depends(clinical_user)):
         quality_check = None
         if scan_path and scan_path.suffix.lower() not in VIDEO_EXTS:
             quality_check = image_quality_result(scan_path)
-            if not quality_check["passed"]:
-                return {
-                    "caseId": case_id,
-                    "analyzed": False,
-                    "status": "Image Quality Check Failed",
-                    "message": quality_check["reason"],
-                    "scan_quality_status": quality_check["status"],
-                    "quality_check": quality_check,
-                    "quality_recommendation": quality_recommendation(quality_check),
-                }
+
+        # Read the persisted result before deciding whether quality failure blocks
+        # this request. The POST analysis route intentionally stores research-only
+        # visualizations with a warning when technical quality checks fail. A GET
+        # must not hide those already-generated results on page refresh.
         row = c.execute("SELECT * FROM segmentation_results WHERE scan_id=? ORDER BY created_at DESC LIMIT 1", (case_id,)).fetchone()
         if row:
             report_row = c.execute("SELECT id FROM reports WHERE scan_id=? ORDER BY created_at DESC LIMIT 1", (case_id,)).fetchone()
             if report_row:
                 log_audit(c, user, "view_report_detail", "report", report_row["id"])
     if not row:
+        if quality_check and not quality_check["passed"]:
+            return {
+                "caseId": case_id,
+                "analyzed": False,
+                "status": "Image Quality Check Failed",
+                "message": quality_check["reason"],
+                "scan_quality_status": quality_check["status"],
+                "quality_check": quality_check,
+                "quality_recommendation": quality_recommendation(quality_check),
+            }
         return {
             "caseId": case_id,
             "analyzed": False,
