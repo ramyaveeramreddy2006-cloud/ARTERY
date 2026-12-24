@@ -404,34 +404,6 @@ export default function ModelComparison() {
 
       <Card className="p-5">
         <div className="mb-3">
-          <h2 className="text-base font-bold text-slate-900">Live Severity Recall &amp; Confusion Summary</h2>
-          <p className="text-xs text-slate-500">Dynamically computed from <span className="font-mono">/api/model/reports</span> — updates automatically when evaluation data changes.</p>
-        </div>
-        {Object.keys(sensitivityPerClass).length > 0 ? (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-5">
-            {Object.entries(sensitivityPerClass)
-              .filter(([name]) => !['accuracy', 'macro avg', 'weighted avg'].includes(name))
-              .map(([name, m]) => {
-                const recallPct = m.recall != null ? m.recall * 100 : 0;
-                return (
-                  <div key={name} className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-center">
-                    <p className="text-[11px] font-bold text-slate-800">{name}</p>
-                    <p className="mt-1 text-xl font-extrabold text-sky-700">{m.recall == null ? 'N/A' : `${recallPct.toFixed(1)}%`}</p>
-                    <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                      <div className="h-full rounded-full bg-sky-600 transition-all" style={{ width: `${Math.min(100, Math.max(0, recallPct))}%` }} />
-                    </div>
-                    <p className="mt-1.5 text-[10px] text-slate-500">Support: {m.support ?? 'N/A'}</p>
-                  </div>
-                );
-              })}
-          </div>
-        ) : (
-          <p className="text-xs text-slate-500">Per-class severity metrics load automatically once a held-out evaluation report is returned by the API.</p>
-        )}
-      </Card>
-
-      <Card className="p-5">
-        <div className="mb-3">
           <h2 className="text-base font-bold text-slate-900">Held-Out Evaluation Dashboard (Confusion Matrix, ROC, GBR &amp; Dice)</h2>
           <p className="text-xs text-slate-500">Generated directly from the held-out test set in <span className="font-mono">training/evaluation_plots.png</span>.</p>
         </div>
