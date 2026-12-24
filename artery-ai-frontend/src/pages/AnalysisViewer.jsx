@@ -5,7 +5,6 @@ import { analyzeCase, analyzeVideoFrame, approveCaseReport, caseDicomFrameUrl, c
 
 const views = [
   { id: 'original', label: 'Original angiogram' },
-  { id: '4panel', label: '⚡ 4-Panel XAI Dashboard' },
   { id: 'denoised', label: 'Denoised X-ray', key: 'denoised_b64' },
   { id: 'comparison', label: 'Lesion comparison', key: 'stenosis_overlay_b64', compare: true },
   { id: 'stenosis', label: 'Stenosis overlay', key: 'stenosis_overlay_b64' },
@@ -53,7 +52,7 @@ export default function AnalysisViewer() {
     try {
       const record = await getCase(id); setCaseData(record); setDicomFrame(Math.floor((Number(record.fileInfo?.dicomMetadata?.frames || 1) - 1) / 2));
       try { setAnnotations(await getReviewAnnotations(id)); } catch { setAnnotations([]); }
-      try { const result = await getCaseAnalysis(id); setAnalysis(result?.analyzed ? result : null); setAnalysisMessage(result?.analyzed ? (result.analysis_warning || '') : result?.message || 'No saved AI analysis is available yet.'); if (result?.analyzed) setActiveView(result.visualizations?.stenosis_overlay_b64 ? 'stenosis' : result.visualizations?.denoised_b64 ? 'denoised' : 'segmentation'); }
+      try { const result = await getCaseAnalysis(id); setAnalysis(result?.analyzed ? result : null); setAnalysisMessage(result?.analyzed ? (result.analysis_warning || '') : result?.message || 'No saved AI analysis is available yet.'); if (result?.analyzed) setActiveView(result.visualizations?.stenosis_overlay_b64 ? 'stenosis' : result.visualizations?.mask_overlay_b64 ? 'segmentation' : result.visualizations?.centerline_overlay_b64 ? 'centerline' : result.visualizations?.candidate_heatmap_b64 ? 'qca' : result.visualizations?.gradcam_heatmap_b64 && result.explainability?.gradcam_available ? 'gradcam' : result.visualizations?.denoised_b64 ? 'denoised' : 'original'); }
       catch (analysisError) {
         setAnalysis(null);
         const message = analysisError.message || 'Saved analysis could not be loaded.';
@@ -94,7 +93,7 @@ export default function AnalysisViewer() {
       setAnalysis(result?.analysis ? { ...result.analysis, analyzed: true } : null);
       setAnalysisMessage(result?.analysis?.analysis_warning || '');
       if (!result?.analysis) await load();
-      else setActiveView(result.analysis.visualizations?.stenosis_overlay_b64 ? 'stenosis' : result.analysis.visualizations?.denoised_b64 ? 'denoised' : 'segmentation');
+      else setActiveView(result.analysis.visualizations?.stenosis_overlay_b64 ? 'stenosis' : result.analysis.visualizations?.mask_overlay_b64 ? 'segmentation' : result.analysis.visualizations?.centerline_overlay_b64 ? 'centerline' : result.analysis.visualizations?.candidate_heatmap_b64 ? 'qca' : result.analysis.visualizations?.gradcam_heatmap_b64 && result.analysis.explainability?.gradcam_available ? 'gradcam' : result.analysis.visualizations?.denoised_b64 ? 'denoised' : 'original');
     } catch (e) {
       const message = e.message || 'Analysis could not be completed.';
       if (qualityIssuePattern.test(message)) {
@@ -188,7 +187,6 @@ export default function AnalysisViewer() {
   const activeReviewCandidate = reviewCandidate || candidates[0]?.candidate_id || 'case-review';
   const denoisedAvailable = Boolean(analysis?.visualizations?.denoised_b64 || denoisedPreview);
   const viewAvailable = view => view.id === 'original'
-    || view.id === '4panel'
     || (isVideo && view.id === 'original')
     || (view.id === 'denoised' && denoisedAvailable)
     || (view.id === 'comparison' && Boolean(imageUrl) && (!isVideo || Boolean(analysis?.visualizations?.original_b64)))
@@ -213,7 +211,7 @@ export default function AnalysisViewer() {
     {error && !qualityIssuePattern.test(error) && <div role="alert" className="mx-4 mt-4 rounded-lg border border-rose-400/30 bg-rose-950/30 p-3 text-sm text-rose-100 sm:mx-6">{error}</div>}
     {qualityFailed && <p role="status" className="mx-4 mt-3 flex items-center gap-2 px-1 text-xs text-amber-200/90 sm:mx-6"><CircleAlert size={14} className="shrink-0"/><span>{analysis ? 'Research-only visualizations are displayed, but this scan failed technical image-quality checks. Do not use these overlays as clinical findings.' : 'Analysis is paused because this scan did not pass image-quality checks.'}</span><Link to={`/upload?caseId=${encodeURIComponent(caseData.id)}`} className="font-semibold underline underline-offset-2">Replace scan</Link></p>}
     <div className="grid min-h-[calc(100vh-130px)] lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_410px]">
-      <section className="flex min-h-[60vh] flex-col border-b border-white/10 lg:border-b-0 lg:border-r"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3 sm:px-6"><div className="flex flex-wrap gap-1.5">{views.map(view => <button key={view.id} type="button" disabled={!viewAvailable(view)} onClick={() => selectView(view)} className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${activeView === view.id ? 'bg-sky-500 text-white' : 'text-slate-300 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35'}`}>{view.id === 'stenosis' && analysis && candidates.length === 0 ? 'Vessel overlay (no stenosis candidate)' : view.label}</button>)}</div><span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">{selectedView?.label}</span></div>
+      <section className="flex min-h-[60vh] flex-col border-b border-white/10 lg:border-b-0 lg:border-r"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3 sm:px-6"><div className="flex flex-wrap gap-1.5">{views.filter(viewAvailable).map(view => <button key={view.id} type="button" onClick={() => selectView(view)} className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${activeView === view.id ? 'bg-sky-500 text-white' : 'text-slate-300 hover:bg-white/10'}`}>{view.id === 'stenosis' && analysis && candidates.length === 0 ? 'Vessel overlay (no stenosis candidate)' : view.label}</button>)}</div><span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">{selectedView?.label}</span></div>
         <div className="flex flex-wrap items-center gap-5 border-b border-white/10 bg-[#111722] px-4 py-2.5 text-[10px] text-slate-300 sm:px-6">
           {!isVideo && <label className="flex items-center gap-2">Zoom <input aria-label="Image zoom" type="range" min="50" max="250" step="10" value={zoom} onChange={event => setZoom(Number(event.target.value))}/><span className="w-10 text-right">{zoom}%</span></label>}
           {analysis && ['segmentation','stenosis','comparison'].includes(activeView) && <label className="flex items-center gap-2">Overlay opacity <input aria-label="Overlay opacity" type="range" min="10" max="100" value={overlayOpacity} onChange={event => setOverlayOpacity(Number(event.target.value))}/><span className="w-8 text-right">{overlayOpacity}%</span></label>}
