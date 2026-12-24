@@ -27,7 +27,9 @@ async function request(path, options = {}) {
       localStorage.removeItem(USER_KEY);
       window.location.assign('/login');
     }
-    throw new Error(payload?.detail || payload?.message || `Request failed (${response.status})`);
+    const detail = payload?.detail;
+    const message = typeof detail === 'string' ? detail : detail?.message || payload?.message;
+    throw new Error(message || `Request failed (${response.status})`);
   }
   return payload;
 }
