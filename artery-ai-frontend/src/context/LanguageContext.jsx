@@ -102,6 +102,19 @@ export function LanguageProvider({ children }) {
     localStorage.setItem('artery_language', language);
     document.documentElement.lang = language;
     document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr';
+    // Trigger Google Translate for every language so the entire page translates automatically
+    try {
+      const targetLang = language === 'en' ? '' : language;
+      const cookieVal = targetLang ? `/en/${targetLang}` : '/en/en';
+      document.cookie = `googtrans=${cookieVal}; path=/`;
+      const combo = document.querySelector('.goog-te-combo');
+      if (combo) {
+        combo.value = language === 'en' ? '' : language;
+        combo.dispatchEvent(new Event('change'));
+      }
+    } catch {
+      // ignore translate widget errors if blocked by browser extensions
+    }
     localizeSubtree(document.body, language);
     const observer = new MutationObserver(records => {
       records.forEach(record => {
