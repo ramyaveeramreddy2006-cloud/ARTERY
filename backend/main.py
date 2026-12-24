@@ -2438,12 +2438,16 @@ def run_ai_analysis(case_id: str, user=Depends(clinical_user)):
     if scan_file_path.suffix.lower() in VIDEO_EXTS:
         raise HTTPException(415, "Choose a timestamp in the video viewer and use Analyze current frame.")
     quality_check = image_quality_result(scan_file_path)
-    if not quality_check["passed"]:
-        raise HTTPException(422, quality_check["reason"])
 
-    # Execute end-to-end AI Analysis
+    # Keep the quality result visible, but allow the research visualization path
+    # to run. The model applies its denoising step internally; failed quality
+    # checks remain warnings and must not be presented as clinical findings.
     analysis_res = ai_engine_instance.analyze_scan(scan_file_path, {"case_id": case_id})
     analysis_res["quality_check"] = quality_check
+    if not quality_check["passed"]:
+        warning = "Research-only visualization generated from a scan that failed image-quality validation. Review the original scan and do not use these overlays as clinical findings. " + str(quality_check.get("reason") or "")
+        prior_warning = analysis_res.get("analysis_warning")
+        analysis_res["analysis_warning"] = f"{prior_warning} {warning}".strip() if prior_warning else warning
 
     persist_analysis_result(case_id, row, analysis_res, user)
 

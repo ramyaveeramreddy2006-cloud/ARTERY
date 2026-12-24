@@ -288,7 +288,7 @@ export default function ExplainableAI() {
   const explainability = analysis?.explainability || {};
   const candidates = analysis?.candidate_regions || visualizations.candidate_regions || [];
   const datasetCase = Boolean(caseData?.datasetOnly || arcadeCasePattern.test(selectedId) || cadicaCasePattern.test(selectedId));
-  const qualityBlocked = analysis?.quality_check?.passed === false || qualityIssuePattern.test(`${analysis?.status || ''} ${analysis?.message || ''} ${analysis?.analysis_warning || ''} ${analysis?.scan_quality_status || ''} ${analysisError}`);
+  const qualityBlocked = analysis?.analyzed !== true && (analysis?.quality_check?.passed === false || qualityIssuePattern.test(`${analysis?.status || ''} ${analysis?.message || ''} ${analysis?.analysis_warning || ''} ${analysis?.scan_quality_status || ''} ${analysisError}`));
   const qualityReason = analysis?.quality_check?.reason || analysis?.message || analysisError || analysis?.analysis_warning || 'The backend blocked analysis because the scan did not pass its image-quality check.';
   const qualityStatus = analysis?.quality_check?.status || analysis?.scan_quality_status || (qualityBlocked ? 'Failed' : analysis ? 'Not blocked' : analysisLoading ? 'Checking' : 'Not run');
   const qualityRecommendation = analysis?.quality_recommendation
