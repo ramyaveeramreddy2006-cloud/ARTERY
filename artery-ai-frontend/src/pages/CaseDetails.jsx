@@ -202,6 +202,7 @@ export default function CaseDetails() {
         </div>
       </div>
 
+      {analysisData?.quality_check?.passed === false && <p role="status" className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><span>The scan failed technical image-quality checks. Any displayed overlays are research-only and must not be used as clinical findings. Review the original scan or upload a readable replacement.</span></p>}
       {analysisError && (scanQualityBlocked
         ? <p role="status" className="flex items-start gap-2 text-sm text-amber-800"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><span>{analysisError} Analysis is paused until the original readable X-ray/DICOM is attached. <Link to={`/viewer/${encodeURIComponent(id)}`} className="font-semibold underline">Open scan viewer</Link>.</span></p>
         : <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{analysisError}</div>)}
