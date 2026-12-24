@@ -402,18 +402,6 @@ export default function ModelComparison() {
         <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-[10px] leading-4 text-amber-900">Metrics reflect the saved held-out report only. Sensitivity/specificity are benchmark statistics, not calibrated per-scan confidence. Inference time is displayed when the report provides it. Results are retrospective and do not establish clinical validation.</p>
       </Card>
 
-      <Card className="p-5">
-        <div className="mb-3">
-          <h2 className="text-base font-bold text-slate-900">Held-Out Evaluation Dashboard (Confusion Matrix, ROC, GBR &amp; Dice)</h2>
-          <p className="text-xs text-slate-500">Generated directly from the held-out test set in <span className="font-mono">training/evaluation_plots.png</span>.</p>
-        </div>
-        <img
-          src="/evaluation_plots.png"
-          alt="Held-out evaluation dashboard: confusion matrix, ROC curve, GBR narrowing agreement, and vessel Dice histogram"
-          className="w-full rounded-xl border border-slate-200 bg-white object-contain"
-        />
-      </Card>
-
       <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-4 flex items-start gap-3 text-xs leading-relaxed text-amber-900">
         <Info size={16} className="text-amber-700 shrink-0 mt-0.5" />
         <div>
