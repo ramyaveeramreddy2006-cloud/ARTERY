@@ -158,8 +158,7 @@ export default function ExplainableAI() {
   const [arcadeSamples, setArcadeSamples] = useState([]);
   const [cadicaSamples, setCadicaSamples] = useState([]);
   const [cadicaTotal, setCadicaTotal] = useState(0);
-  // Show every CADICA X-ray by default; users can opt into the annotation-only view.
-  const [cadicaAnnotatedOnly, setCadicaAnnotatedOnly] = useState(false);
+  const [cadicaAnnotatedOnly, setCadicaAnnotatedOnly] = useState(true);
   const [researchDataset, setResearchDataset] = useState('synthetic');
   const [researchQuery, setResearchQuery] = useState('');
   const [researchOffset, setResearchOffset] = useState(0);
@@ -211,7 +210,7 @@ export default function ExplainableAI() {
   useEffect(() => {
     let active = true;
     setResearchLoading(true);
-    Promise.allSettled([getDatasetImages(), getCadicaImages({ limit: 100, offset: 0, annotatedOnly: false })])
+    Promise.allSettled([getDatasetImages(), getCadicaImages({ limit: 100, offset: 0, annotatedOnly: true })])
       .then(([arcadeResult, cadicaResult]) => {
         if (!active) return;
         if (arcadeResult.status === 'fulfilled') setArcadeSamples(arcadeResult.value?.images || []);
