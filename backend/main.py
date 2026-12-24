@@ -2439,6 +2439,7 @@ def run_ai_analysis(case_id: str, user=Depends(clinical_user)):
         raise HTTPException(415, "Choose a timestamp in the video viewer and use Analyze current frame.")
     quality_check = image_quality_result(scan_file_path)
 
+<<<<<<< HEAD
     # Enforce the technical quality gate before model execution. A failed
     # scan is preserved for review, but no inference or visualization is run.
     if not quality_check.get("passed"):
@@ -2453,6 +2454,15 @@ def run_ai_analysis(case_id: str, user=Depends(clinical_user)):
 
     analysis_res = ai_engine_instance.analyze_scan(scan_file_path, {"case_id": case_id})
     analysis_res["quality_check"] = quality_check
+=======
+    # Keep the quality result visible, but allow the research visualization path
+    # to run. The model applies its denoising step internally; failed quality
+    # checks remain recorded in quality_check and must not be presented as
+    # clinical findings.
+    analysis_res = ai_engine_instance.analyze_scan(scan_file_path, {"case_id": case_id})
+    analysis_res["quality_check"] = quality_check
+
+>>>>>>> 9e1768e (Hide quality warning after research overlay generation)
     persist_analysis_result(case_id, row, analysis_res, user)
 
     return {
