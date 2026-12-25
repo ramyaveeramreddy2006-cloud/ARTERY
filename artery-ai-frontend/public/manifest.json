@@ -1,0 +1,18 @@
+{
+  "name": "ArteryVision — Coronary Angiography AI",
+  "short_name": "ArteryVision",
+  "description": "Deep learning vessel segmentation, explainable stenosis localization, QCA analysis, and clinical reporting.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0c1018",
+  "theme_color": "#0284c7",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 192 192%22><rect width=%22192%22 height=%22192%22 rx=%2236%22 fill=%22%230284c7%22/><path d=%22M148 96h-24l-18 54L78 42 60 96H44%22 fill=%22none%22 stroke=%22white%22 stroke-width=%2214%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/></svg>",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
