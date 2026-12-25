@@ -95,6 +95,26 @@ export default function Appointments() {
                       Start Video Consultation
                     </a>
                   )}
+                  <a
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                    href={`https://wa.me/?text=${encodeURIComponent(`ArteryVision Appointment ${appointment.id}: ${dateLabel(appointment.scheduledAt)}. Join video call: https://meet.jit.si/ArteryVision-${appointment.id}`)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    WhatsApp
+                  </a>
+                  <a
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-800 hover:bg-sky-100"
+                    href={`sms:?body=${encodeURIComponent(`ArteryVision Appointment ${appointment.id}: ${dateLabel(appointment.scheduledAt)}. Video: https://meet.jit.si/ArteryVision-${appointment.id}`)}`}
+                  >
+                    SMS
+                  </a>
+                  <a
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100"
+                    href="tel:108"
+                  >
+                    Emergency (108)
+                  </a>
                 </div>
 
                 {(canManage || canCancel) && (
