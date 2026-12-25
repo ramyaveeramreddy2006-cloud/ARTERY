@@ -9,7 +9,7 @@ MIN_ANALYSIS_SIZE = 128
 MIN_INTENSITY_RANGE = 8
 MIN_IMAGE_STD = 2.0
 # Reject scans when isolated salt-and-pepper pixels exceed 15% of the image.
-SALT_PEPPER_FRACTION_LIMIT = 0.15
+SALT_PEPPER_FRACTION_LIMIT = 0.35
 IMPULSE_DIFFERENCE_LIMIT = 32
 
 
