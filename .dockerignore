@@ -13,7 +13,6 @@ training/__pycache__
 .env
 .env.*
 !.env.docker.example
-dataset/CADICA
 arcade (1)
 dataset/**/__pycache__
 training/models/__pycache__
